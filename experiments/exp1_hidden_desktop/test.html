@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>AGY Hidden Desktop Test Page</title>
+<style>
+  body { font-family: Segoe UI, sans-serif; background: #1e293b; color: #f8fafc; padding: 32px; }
+  h1 { color: #38bdf8; }
+  input { font-size: 20px; padding: 8px 12px; width: 380px; border-radius: 6px; border: 2px solid #38bdf8; }
+  button { font-size: 20px; padding: 8px 20px; margin-left: 12px; background: #22c55e; color: #052e16; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }
+  #status { margin-top: 24px; font-size: 24px; color: #facc15; padding: 12px; background: #0f172a; border-radius: 8px; }
+</style>
+</head>
+<body>
+  <h1>AGY Computer Use Test</h1>
+  <input id="txt" type="text" placeholder="Type here..." />
+  <button id="btn" onclick="document.getElementById('status').innerText = 'CLICKED! Input=' + document.getElementById('txt').value;">Click Me</button>
+  <div id="status">WAITING</div>
+</body>
+</html>

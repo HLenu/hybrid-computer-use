@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-computer"
+version = "0.3.0"
+description = "hybrid-computer-use: isolated Windows Computer Use MCP server (Child Session desktop + AppContainer sandbox), built for Antigravity"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "HLenu" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["mcp", "computer-use", "windows", "ai-agent", "appcontainer", "sandbox", "gui-automation", "antigravity"]
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+]
+
+[project.urls]
+Homepage = "https://github.com/HLenu/hybrid-computer-use"
+Repository = "https://github.com/HLenu/hybrid-computer-use"
+Issues = "https://github.com/HLenu/hybrid-computer-use/issues"
+
+[project.scripts]
+agy-computer-mcp = "agy_computer.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

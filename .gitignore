@@ -1,0 +1,42 @@
+# Compiled native artifacts
+bin/*.exe
+bin/*.dll
+bin/*.pdb
+experiments/**/*.exe
+experiments/**/*.dll
+experiments/**/*.pdb
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Runtime logs, temp files & sensitive credentials
+*.log
+*.tmp
+*.dpapi
+*_cfg_*.json
+*_state_*.json
+active_session.json
+session_boot.json
+
+# Test outputs & experiment browser caches / screenshots
+tests/out/
+tests/out_v2/
+tests/out_m1/
+tests/out_m2/
+experiments/**/edge_profile*/
+experiments/**/_tmp_*/
+experiments/**/out/
+experiments/**/*.png
+experiments/**/*.jpg
+
+# Experiment raw outputs (host snapshots; never commit)
+experiments/**/*.json
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
