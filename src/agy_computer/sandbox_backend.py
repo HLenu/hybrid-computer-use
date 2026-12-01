@@ -234,6 +234,8 @@ class IsolatedSandboxBackend(ComputerBackend):
                 f"IsolatedSandboxBackend '{self.computer_id}' was already destroyed; construct a new instance."
             )
 
+        if not self.runner_exe.exists():
+            raise FileNotFoundError(f"Native binary missing: {self.runner_exe}. Run native/build.ps1 first.")
         t0 = time.monotonic()
         self.sandbox_root.mkdir(parents=True, exist_ok=True)
         # Hold exclusive cross-process kernel lease BEFORE provisioning so concurrent GC never races us.
@@ -503,7 +505,7 @@ class IsolatedSandboxBackend(ComputerBackend):
         }
         fully_cleaned = False
         try:
-            if self.runner_exe.exists():
+            if self._lock_handle is not None or self.meta_file.exists() or self.sandbox_dir.exists():
                 cleanup_res = self._run_runner(
                     "cleanup",
                     {

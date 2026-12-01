@@ -262,8 +262,15 @@ class AgyChildSessionHost
 
     static void RunHidden(string exe, string args)
     {
-        var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        using (var p = Process.Start(psi)) { p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd(); p.WaitForExit(10000); }
+        var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true };
+        using (var p = Process.Start(psi))
+        {
+            if (!p.WaitForExit(10000))
+            {
+                try { p.Kill(); } catch (InvalidOperationException) { }
+                p.WaitForExit(1000);
+            }
+        }
     }
 
     static void SpawnAgentLegacy(uint sid, string binDir, int agentPort, string token, string logPath)

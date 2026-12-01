@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from weakref import WeakValueDictionary
 
 from .backend import ComputerBackend
 from .child_session_backend import ChildSessionBackend
@@ -43,6 +44,7 @@ MemoryProvider = Callable[[], Dict[str, float]]
 
 _ACTIVE_CHILD_STATES = ("creating", "running", "warm_detached", "stopping", "logging_off", "logoff_pending")
 _VALID_CONFLICT_POLICIES = ("error", "evict_idle", "evict")
+_MAX_STOPPED_RECORDS = 128
 
 
 class SessionLimitError(RuntimeError):
@@ -122,7 +124,8 @@ class ComputerManager:
 
         self._lock = threading.RLock()
         self._child_lifecycle_lock = threading.Lock()
-        self._id_locks: Dict[str, threading.Lock] = {}
+        # Lifecycle callers hold a strong reference even while waiting to acquire the lock.
+        self._id_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._records: Dict[str, ComputerRecord] = {}
         self._backend_types: Dict[str, _BackendSpec] = {}
         self._next_generation = 0
@@ -205,6 +208,15 @@ class ComputerManager:
                 self._id_locks[cid] = lk
             return lk
 
+    def _retain_stopped_record(self, rec: ComputerRecord) -> None:
+        """Keep the most recently stopped records for list/status, under self._lock."""
+        cid = rec.computer_id
+        self._records.pop(cid)
+        self._records[cid] = rec
+        stopped = [key for key, value in self._records.items() if value.state == "stopped"]
+        for old_cid in stopped[:-_MAX_STOPPED_RECORDS]:
+            self._records.pop(old_cid)
+
     def register_backend_type(
         self,
         backend_type: str,
@@ -283,6 +295,8 @@ class ComputerManager:
                         cur.logoff_pending = False
                         if cur.remove_when_cleared:
                             self._records.pop(cid, None)
+                        else:
+                            self._retain_stopped_record(cur)
 
     def _evict_or_reject_child_conflicts(self, target_id: str, conflict_policy: str) -> None:
         self._refresh_pending_logoffs(probe_timeout_sec=1.5)
@@ -643,6 +657,8 @@ class ComputerManager:
         if spec.consumes_child_session_slot:
             self._refresh_pending_logoffs(probe_timeout_sec=1.5)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("ComputerManager is closed.")
             existing = self._records.get(cid)
 
         if existing is not None:
@@ -661,6 +677,7 @@ class ComputerManager:
                     with self._lock:
                         existing.state = "stopped"
                         existing.session_id = None
+                        self._retain_stopped_record(existing)
                     raise
                 now_mono = time.monotonic()
                 with self._lock:
@@ -858,6 +875,8 @@ class ComputerManager:
                     rec.session_id = None
                     if remove_record:
                         self._records.pop(cid, None)
+                    else:
+                        self._retain_stopped_record(rec)
             raise
 
         if res.get("aborted"):
@@ -895,6 +914,8 @@ class ComputerManager:
                     rec.reclaim_count += 1
                 if remove_record:
                     self._records.pop(cid, None)
+                else:
+                    self._retain_stopped_record(rec)
         return {"computerId": cid, **res}
 
     def destroy(self, computer_id: str = "default", logoff: Optional[bool] = None) -> Dict[str, Any]:

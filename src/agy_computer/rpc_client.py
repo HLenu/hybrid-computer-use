@@ -57,6 +57,7 @@ class JsonRpcTcpClient:
         self._max_line_bytes = max(1024, int(max_line_bytes))
         self._pool_lock = threading.Lock()
         self._pool: List[socket.socket] = []
+        self._active: Set[socket.socket] = set()
         self._closed = False
 
     def _acquire_sock(self, timeout: float) -> Tuple[socket.socket, bool]:
@@ -75,28 +76,44 @@ class JsonRpcTcpClient:
                     except OSError:
                         pass
                     continue
+                self._active.add(sock)
                 return sock, True
 
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with self._pool_lock:
+                if self._closed:
+                    raise RuntimeError("JsonRpcTcpClient is closed")
+                self._active.add(sock)
+        except BaseException:
+            sock.close()
+            raise
         return sock, False
 
-    def _release_sock(self, sock: socket.socket) -> None:
+    def _release_sock(self, sock: socket.socket, healthy: bool) -> None:
         with self._pool_lock:
-            if self._closed or len(self._pool) >= self._pool_size:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            self._active.discard(sock)
+            if healthy and not self._closed and len(self._pool) < self._pool_size:
+                self._pool.append(sock)
                 return
-            self._pool.append(sock)
+        try:
+            sock.close()
+        except OSError:
+            pass
 
     def close(self) -> None:
         with self._pool_lock:
             self._closed = True
-            socks = self._pool
+            socks = [*self._pool, *self._active]
             self._pool = []
+            self._active.clear()
         for sock in socks:
+            # Stop an in-progress recv/send as well as releasing the owned socket.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
@@ -159,13 +176,7 @@ class JsonRpcTcpClient:
             setattr(exc, "_agi_reused_from_pool", reused_from_pool)
             raise
         finally:
-            if healthy:
-                self._release_sock(sock)
-            else:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            self._release_sock(sock, healthy)
 
     def call(
         self,

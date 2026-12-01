@@ -180,11 +180,12 @@ def _spawn_on_default_desktop(cmd_line: str, stdin_bytes: Optional[bytes] = None
                 h_write = wintypes.HANDLE()
             pid = int(pi.dwProcessId)
             # Capture creation time directly from the original process handle BEFORE closing it (zero PID-reuse window).
-            creation_time = get_handle_creation_time(int(pi.hProcess))
-            kernel32.CloseHandle(pi.hThread)
-            kernel32.CloseHandle(pi.hProcess)
-            return pid, creation_time
+            return pid, get_handle_creation_time(int(pi.hProcess))
         finally:
+            if pi.hThread:
+                kernel32.CloseHandle(pi.hThread)
+            if pi.hProcess:
+                kernel32.CloseHandle(pi.hProcess)
             if h_read.value:
                 kernel32.CloseHandle(h_read)
             if h_write.value:

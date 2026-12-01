@@ -6,7 +6,6 @@ import ctypes
 from ctypes import wintypes
 import importlib.metadata
 import json
-import msvcrt
 import os
 import re
 import secrets
@@ -22,6 +21,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 _T = TypeVar("_T")
 _leaked_timeout_lock = threading.Lock()
 _leaked_timeout_threads = 0
+_timeout_worker_slots = threading.BoundedSemaphore(16)
+_wts_probe_slots = threading.BoundedSemaphore(1)
+_wts_logoff_slots = threading.BoundedSemaphore(1)
 
 COMPUTER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,20}$")
@@ -402,6 +404,8 @@ def open_verified_regular_file_for_read(
 
     Returns (os_fd, canonical_path, byte_size). Caller owns and must close os_fd.
     """
+    import msvcrt
+
     ws_canon = resolve_verified_workspace_root(
         workspace_root,
         trusted_parent=trusted_parent,
@@ -873,20 +877,33 @@ def get_memory_status() -> Dict[str, float]:
 
 
 def get_leaked_timeout_thread_count() -> int:
-    """Return the cumulative count of daemon threads leaked by timed-out run_with_timeout calls."""
+    """Return the cumulative count of timeout workers that outlived their caller's deadline."""
     with _leaked_timeout_lock:
         return _leaked_timeout_threads
 
 
-def run_with_timeout(fn: Callable[[], _T], timeout_sec: float) -> Tuple[bool, Any]:
+def run_with_timeout(
+    fn: Callable[[], _T],
+    timeout_sec: float,
+    *,
+    worker_slots: threading.BoundedSemaphore = _timeout_worker_slots,
+) -> Tuple[bool, Any]:
     """Run a potentially blocking Win32 call on a daemon thread with a hard wall-clock timeout.
 
     Returns (completed, result_or_exception). Never blocks caller past timeout_sec even if the
     underlying Win32 ALPC/RPC call stalls inside TermService/WUDFHost.
+    An occupied worker slot lasts until the underlying call exits. Waiting for a slot
+    uses the same deadline as waiting for the call.
     """
     global _leaked_timeout_threads
     done = threading.Event()
     box: Dict[str, Any] = {"ok": False, "val": None, "err": None}
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    if not worker_slots.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        return False, None
+    if deadline <= time.monotonic():
+        worker_slots.release()
+        return False, None
 
     def _worker() -> None:
         try:
@@ -895,17 +912,22 @@ def run_with_timeout(fn: Callable[[], _T], timeout_sec: float) -> Tuple[bool, An
         except Exception as exc:
             box["err"] = exc
         finally:
+            worker_slots.release()
             done.set()
 
     t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    if not done.wait(timeout=max(0.0, float(timeout_sec))):
+    try:
+        t.start()
+    except BaseException:
+        worker_slots.release()
+        raise
+    if not done.wait(timeout=max(0.0, deadline - time.monotonic())):
         with _leaked_timeout_lock:
             _leaked_timeout_threads += 1
             leaked_count = _leaked_timeout_threads
         print(
             f"[agy_computer] Warning: run_with_timeout({timeout_sec:.2f}s) timed out; "
-            f"leaked daemon thread (total={leaked_count}).",
+            f"worker still running (observed timeouts={leaked_count}).",
             file=sys.stderr,
         )
         return False, None
@@ -992,6 +1014,7 @@ def find_user_sessions_bounded(
         completed, res = run_with_timeout(
             lambda: find_user_sessions_checked(username, active_only=active_only),
             timeout_sec=timeout_sec,
+            worker_slots=_wts_probe_slots,
         )
     except Exception:
         return False, []
@@ -1020,7 +1043,10 @@ def logoff_session_bounded(session_id: int, timeout_sec: float = 3.0) -> Tuple[b
     if timeout_sec <= 0.0:
         return False, False
     try:
-        completed, ok = run_with_timeout(lambda: logoff_session(sid, wait=False), timeout_sec=timeout_sec)
+        completed, ok = run_with_timeout(
+            lambda: logoff_session(sid, wait=False), timeout_sec=timeout_sec,
+            worker_slots=_wts_logoff_slots,
+        )
         return completed, bool(ok) if completed else False
     except Exception:
         return True, False

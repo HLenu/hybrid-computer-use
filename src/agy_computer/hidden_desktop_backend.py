@@ -157,6 +157,10 @@ class HiddenDesktopBackend(RpcComputerBackendMixin, ComputerBackend):
                 self._proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+                self._proc.wait(timeout=3.0)
+            for stream in (self._proc.stdin, self._proc.stdout):
+                if stream is not None:
+                    stream.close()
         self._proc = None
         self._rpc = None
         return {"ok": True, "backend": "hidden_desktop"}

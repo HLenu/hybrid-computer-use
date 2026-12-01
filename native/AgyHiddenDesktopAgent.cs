@@ -11,6 +11,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 
@@ -47,6 +48,7 @@ class AgyHiddenDesktopAgent
     const short SW_HIDE = 0;
     const uint HANDLE_FLAG_INHERIT = 0x00000001;
     const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+    const int PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D;
     const int JobObjectExtendedLimitInformation = 9;
     const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
     const uint WAIT_TIMEOUT = 0x00000102;
@@ -122,9 +124,8 @@ class AgyHiddenDesktopAgent
     class DesktopWorkItem
     {
         public Func<Dictionary<string, object>> Action;
-        public Dictionary<string, object> Result;
-        public Exception Error;
-        public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+        public readonly TaskCompletionSource<Dictionary<string, object>> Completion =
+            new TaskCompletionSource<Dictionary<string, object>>();
     }
 
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -134,8 +135,6 @@ class AgyHiddenDesktopAgent
     static extern IntPtr CreateDesktop(string lpszDesktop, IntPtr lpszDevice, IntPtr pDevmode, uint dwFlags, uint dwDesiredAccess, IntPtr lpsa);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr hDesktop);
     [DllImport("user32.dll")] static extern bool SetThreadDesktop(IntPtr hDesktop);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inh, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
     [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc lpfn, IntPtr lParam);
@@ -196,10 +195,10 @@ class AgyHiddenDesktopAgent
     static readonly ImageCodecInfo JpegCodec = FindJpegCodec();
     static readonly CacheRequest UiaWalkCache = BuildUiaWalkCache();
     static readonly Dictionary<string, AutomationElement> RefMap = new Dictionary<string, AutomationElement>();
-    static readonly List<uint> LaunchedPids = new List<uint>();
     static readonly BlockingCollection<DesktopWorkItem> DesktopQueue = new BlockingCollection<DesktopWorkItem>();
 
     static IntPtr _hDesk;
+    static IntPtr _launchJob;
     static string _deskName;
     static int _width = 1280, _height = 800;
     static string _token = "";
@@ -409,8 +408,9 @@ class AgyHiddenDesktopAgent
                     using (var wg = Graphics.FromImage(wb))
                     {
                         IntPtr hdc = wg.GetHdc();
-                        bool ok = PrintWindow(h, hdc, PW_RENDERFULLCONTENT);
-                        wg.ReleaseHdc(hdc);
+                        bool ok;
+                        try { ok = PrintWindow(h, hdc, PW_RENDERFULLCONTENT); }
+                        finally { wg.ReleaseHdc(hdc); }
                         if (ok) g.DrawImage(wb, r.Left, r.Top);
                     }
                 }
@@ -419,21 +419,21 @@ class AgyHiddenDesktopAgent
             Bitmap outBmp = canvas;
             Bitmap scaledBmp = null;
             int outW = _width, outH = _height;
-            if (scale < 0.999)
-            {
-                outW = Math.Max(1, (int)Math.Round(_width * scale));
-                outH = Math.Max(1, (int)Math.Round(_height * scale));
-                scaledBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
-                using (var sg = Graphics.FromImage(scaledBmp))
-                {
-                    sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    sg.DrawImage(canvas, 0, 0, outW, outH);
-                }
-                outBmp = scaledBmp;
-            }
-
             try
             {
+                if (scale < 0.999)
+                {
+                    outW = Math.Max(1, (int)Math.Round(_width * scale));
+                    outH = Math.Max(1, (int)Math.Round(_height * scale));
+                    scaledBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
+                    using (var sg = Graphics.FromImage(scaledBmp))
+                    {
+                        sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        sg.DrawImage(canvas, 0, 0, outW, outH);
+                    }
+                    outBmp = scaledBmp;
+                }
+
                 bool needSave = !string.IsNullOrEmpty(savePath);
                 string b64 = null;
                 if (needSave || includeBase64)
@@ -752,12 +752,38 @@ class AgyHiddenDesktopAgent
         string cmd = GetStr(p, "command", "");
         string args = GetStr(p, "args", "");
         string full = string.IsNullOrEmpty(args) ? cmd : (cmd + " " + args);
-        var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), lpDesktop = "WinSta0\\" + _deskName };
+        var si = new STARTUPINFOEX();
+        si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+        si.StartupInfo.lpDesktop = "WinSta0\\" + _deskName;
+        IntPtr listSize = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref listSize);
+        IntPtr jobList = IntPtr.Zero;
+        bool initialized = false;
         PROCESS_INFORMATION pi;
-        if (!CreateProcess(null, full, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out pi))
-            throw new Exception("CreateProcess failed: " + Marshal.GetLastWin32Error());
-        LaunchedPids.Add(pi.dwProcessId);
-        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        try
+        {
+            si.lpAttributeList = Marshal.AllocHGlobal(listSize);
+            if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, ref listSize))
+                throw new Exception("InitializeProcThreadAttributeList(launch) failed err=" + Marshal.GetLastWin32Error());
+            initialized = true;
+            jobList = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(jobList, _launchJob);
+            // Assign at creation so even a killed agent cannot leave a suspended child outside the job.
+            if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobList, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+                throw new Exception("UpdateProcThreadAttribute(job list) failed err=" + Marshal.GetLastWin32Error());
+            if (!CreateProcessW(null, new StringBuilder(full), IntPtr.Zero, IntPtr.Zero, false,
+                EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, null, ref si, out pi))
+                throw new Exception("CreateProcessW(launch) failed err=" + Marshal.GetLastWin32Error());
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        finally
+        {
+            if (initialized) DeleteProcThreadAttributeList(si.lpAttributeList);
+            if (si.lpAttributeList != IntPtr.Zero) Marshal.FreeHGlobal(si.lpAttributeList);
+            if (jobList != IntPtr.Zero) Marshal.FreeHGlobal(jobList);
+        }
         Thread.Sleep(GetInt(p, "waitMs", 1200));
         IntPtr found = IntPtr.Zero;
         foreach (var h in GetVisibleTopWindows())
@@ -1134,9 +1160,6 @@ class AgyHiddenDesktopAgent
             case "exec":
                 return DoExec(p);
             case "shutdown":
-                _running = false;
-                DesktopQueue.CompleteAdding();
-                if (_listener != null) { try { _listener.Stop(); } catch { } }
                 return new Dictionary<string, object> { { "ok", true } };
         }
 
@@ -1150,9 +1173,7 @@ class AgyHiddenDesktopAgent
         {
             throw new ObjectDisposedException("Hidden desktop agent is shutting down.");
         }
-        item.Done.Wait();
-        if (item.Error != null) throw item.Error;
-        return item.Result;
+        return item.Completion.Task.GetAwaiter().GetResult();
     }
 
     static void HandleClientConnection(TcpClient c)
@@ -1176,12 +1197,14 @@ class AgyHiddenDesktopAgent
                         if (string.IsNullOrWhiteSpace(line)) continue;
                         var resp = new Dictionary<string, object>();
                         bool closeAfterReply = false;
+                        bool stopAfterReply = false;
                         try
                         {
                             var req = json.Deserialize<Dictionary<string, object>>(line);
                             if (req == null) throw new ArgumentException("Empty JSON object.");
                             resp["ok"] = true;
                             resp["result"] = Dispatch(req);
+                            stopAfterReply = GetStr(req, "method", "") == "shutdown";
                             authenticated = true;
                         }
                         catch (UnauthorizedAccessException ex)
@@ -1191,7 +1214,15 @@ class AgyHiddenDesktopAgent
                             closeAfterReply = !authenticated;
                         }
                         catch (Exception ex) { resp["ok"] = false; resp["error"] = ex.Message; }
-                        w.WriteLine(json.Serialize(resp));
+                        try { w.WriteLine(json.Serialize(resp)); }
+                        finally
+                        {
+                            if (stopAfterReply)
+                            {
+                                _running = false;
+                                if (_listener != null) { try { _listener.Stop(); } catch { } }
+                            }
+                        }
                         if (closeAfterReply) break;
                     }
                 }
@@ -1255,9 +1286,18 @@ class AgyHiddenDesktopAgent
             return;
         }
 
-        _deskName = "AgyHidden_" + Process.GetCurrentProcess().Id;
+        using (var process = Process.GetCurrentProcess())
+            _deskName = "AgyHidden_" + process.Id;
         _hDesk = CreateDesktop(_deskName, IntPtr.Zero, IntPtr.Zero, 0, DESKTOP_ALL, IntPtr.Zero);
         if (_hDesk == IntPtr.Zero) throw new Exception("CreateDesktop failed: " + Marshal.GetLastWin32Error());
+        _launchJob = CreateJobObjectW(IntPtr.Zero, null);
+        if (_launchJob == IntPtr.Zero)
+            throw new Exception("CreateJobObjectW(launch) failed err=" + Marshal.GetLastWin32Error());
+        var launchLimits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        launchLimits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(_launchJob, JobObjectExtendedLimitInformation, ref launchLimits,
+            (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION))))
+            throw new Exception("SetInformationJobObject(launch) failed err=" + Marshal.GetLastWin32Error());
 
         // Dedicated MTA desktop-bound worker thread handles all GUI/UIA work while TCP accepts run concurrently.
         var desktopReady = new ManualResetEventSlim(false);
@@ -1278,11 +1318,15 @@ class AgyHiddenDesktopAgent
             desktopReady.Set();
             foreach (var item in DesktopQueue.GetConsumingEnumerable())
             {
-                try { item.Result = item.Action(); }
-                catch (Exception ex) { item.Error = ex; }
-                finally { item.Done.Set(); }
+                try
+                {
+                    if (!_running) throw new ObjectDisposedException("Hidden desktop agent is shutting down.");
+                    item.Completion.SetResult(item.Action());
+                }
+                catch (Exception ex) { item.Completion.SetException(ex); }
             }
         });
+        desktopThread.IsBackground = true;
         desktopThread.Start();
         desktopReady.Wait();
         if (desktopInitError != null) throw desktopInitError;
@@ -1331,13 +1375,11 @@ class AgyHiddenDesktopAgent
 
         try { listener.Stop(); } catch { }
         DesktopQueue.CompleteAdding();
-        desktopThread.Join(3000);
-
-        foreach (uint pid in LaunchedPids)
+        if (desktopThread.Join(2500))
         {
-            try { Process.GetProcessById((int)pid).Kill(); } catch { }
+            CloseHandle(_launchJob);
+            CloseDesktop(_hDesk);
         }
-        Thread.Sleep(200);
-        CloseDesktop(_hDesk);
+        // If Win32/UIA is still blocked, process exit closes the job and desktop handles.
     }
 }

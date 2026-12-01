@@ -165,7 +165,7 @@ class AgySessionAgent
     const int AUTH_FIRST_FRAME_MS = 5000;
     const int IDLE_KEEPALIVE_MS = 30000;
     const int MAX_FRAME_DEADLINE_MS = 15000;
-    static int _activeConns = 0;
+    static readonly Dictionary<TcpClient, int> ActiveClients = new Dictionary<TcpClient, int>();
 
     [StructLayout(LayoutKind.Sequential)]
     struct INPUT { public uint type; public InputUnion U; }
@@ -780,21 +780,21 @@ class AgySessionAgent
             Bitmap outBmp = bmp;
             Bitmap scaledBmp = null;
             int outW = w, outH = h;
-            if (scale < 0.999)
-            {
-                outW = Math.Max(1, (int)Math.Round(w * scale));
-                outH = Math.Max(1, (int)Math.Round(h * scale));
-                scaledBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
-                using (var sg = Graphics.FromImage(scaledBmp))
-                {
-                    sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    sg.DrawImage(bmp, 0, 0, outW, outH);
-                }
-                outBmp = scaledBmp;
-            }
-
             try
             {
+                if (scale < 0.999)
+                {
+                    outW = Math.Max(1, (int)Math.Round(w * scale));
+                    outH = Math.Max(1, (int)Math.Round(h * scale));
+                    scaledBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
+                    using (var sg = Graphics.FromImage(scaledBmp))
+                    {
+                        sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        sg.DrawImage(bmp, 0, 0, outW, outH);
+                    }
+                    outBmp = scaledBmp;
+                }
+
                 bool needSave = !string.IsNullOrEmpty(savePath);
                 string b64 = null;
                 if (needSave || includeBase64)
@@ -2011,7 +2011,25 @@ class AgySessionAgent
         catch { }
         finally
         {
-            Interlocked.Decrement(ref _activeConns);
+            lock (ActiveClients) ActiveClients.Remove(client);
+        }
+    }
+
+    static void RetireListener(TcpListener listener)
+    {
+        try { listener.Stop(); } catch { }
+        var retiredClients = new List<TcpClient>();
+        lock (ActiveClients)
+        {
+            int current = Thread.VolatileRead(ref _generation);
+            foreach (var entry in ActiveClients)
+            {
+                if (entry.Value != current) retiredClients.Add(entry.Key);
+            }
+        }
+        foreach (var client in retiredClients)
+        {
+            try { client.Close(); } catch { }
         }
     }
 
@@ -2035,17 +2053,17 @@ class AgySessionAgent
                 break;
             }
 
-            if (Interlocked.Increment(ref _activeConns) > MAX_CONCURRENT_CONNS)
+            lock (ActiveClients)
             {
-                Interlocked.Decrement(ref _activeConns);
-                try { client.Close(); } catch { }
-                continue;
+                if (_running && Thread.VolatileRead(ref _generation) == myGen && ActiveClients.Count < MAX_CONCURRENT_CONNS)
+                {
+                    ActiveClients.Add(client, myGen);
+                    if (ThreadPool.QueueUserWorkItem(_ => HandleClientConnection(client, expectedToken, myGen)))
+                        continue;
+                    ActiveClients.Remove(client);
+                }
             }
-            if (!ThreadPool.QueueUserWorkItem(_ => HandleClientConnection(client, expectedToken, myGen)))
-            {
-                Interlocked.Decrement(ref _activeConns);
-                try { client.Close(); } catch { }
-            }
+            try { client.Close(); } catch { }
         }
     }
 
@@ -2079,7 +2097,7 @@ class AgySessionAgent
                                 if (activeListener != null && reqPort > 0 && reqPort == activePort)
                                 {
                                     Interlocked.Increment(ref _generation);
-                                    try { activeListener.Stop(); } catch { }
+                                    RetireListener(activeListener);
                                     activeListener = null;
                                     _activeListener = null;
                                     activePort = 0;
@@ -2118,7 +2136,7 @@ class AgySessionAgent
                                     int newGen = Interlocked.Increment(ref _generation);
                                     if (activeListener != null)
                                     {
-                                        try { activeListener.Stop(); } catch { }
+                                        RetireListener(activeListener);
                                         activeListener = null;
                                     }
                                     if (serveThread != null) { serveThread.Join(2000); serveThread = null; }
