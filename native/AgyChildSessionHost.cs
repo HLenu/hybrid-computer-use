@@ -1243,7 +1243,7 @@ class AgyChildSessionHost
             Application.DoEvents();
             Thread.Sleep(50);
         }
-        if (shared.LogoffOnExit && childSid != 0xFFFFFFFF && childSid > 1)
+        if (shared.LogoffOnExit && childSid != uint.MaxValue && childSid > 1 && childSid == FindChildSessionForUser(user))
         {
             WTSLogoffSession(IntPtr.Zero, childSid, false);
             Thread.Sleep(200);

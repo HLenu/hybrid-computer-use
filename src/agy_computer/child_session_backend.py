@@ -585,20 +585,15 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
             "remainingSessions": [],
         }
         if do_logoff:
-            logged_sids: set[int] = set()
-            if known_sid is not None and known_sid > 1 and rem() > 0.1:
-                completed, api_ok = logoff_session_bounded(known_sid, timeout_sec=min(3.0, rem()))
-                if completed and api_ok:
-                    logged_sids.add(known_sid)
-            if not logged_sids and rem() > 0.1:
+            if rem() > 0.1:
                 probe_ok, sessions = find_user_sessions_bounded(self.username, timeout_sec=min(2.0, rem()))
                 if probe_ok:
                     for sess in sessions:
                         sid = int(sess["sessionId"])
-                        if sid not in logged_sids and sess["state"] not in (7, 8, 9) and rem() > 0.1:
-                            completed, api_ok = logoff_session_bounded(sid, timeout_sec=min(2.5, rem()))
-                            if completed and api_ok:
-                                logged_sids.add(sid)
+                        if known_sid is not None and sid != known_sid:
+                            continue
+                        if sess["state"] not in (7, 8, 9) and rem() > 0.1:
+                            logoff_session_bounded(sid, timeout_sec=min(3.0, rem()))
 
             # Wait within the SAME total deadline (tolerating 360tray 10-15s delay without exceeding budget!)
             logoff_info = wait_user_sessions_logged_off(self.username, timeout_sec=rem())

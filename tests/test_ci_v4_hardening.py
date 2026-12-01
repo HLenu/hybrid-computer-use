@@ -54,6 +54,21 @@ from agy_computer.win32_utils import (
 )
 
 
+def seal_control_fixture(directory: Path) -> None:
+    """Install the same protected allowlist as setup, independent of the runner's ACL."""
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; "
+         "$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; "
+         "$acl = New-Object System.Security.AccessControl.DirectorySecurity; "
+         "$acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;' + $owner.Value + ')', "
+         "[System.Security.AccessControl.AccessControlSections]::Access); "
+         "$acl.SetOwner($owner); Set-Acl -LiteralPath $env:AGY_TEST_CONTROL_DIRECTORY -AclObject $acl"],
+        env={**os.environ, "AGY_TEST_CONTROL_DIRECTORY": str(directory)},
+        check=True, capture_output=True,
+    )
+
+
 class _FakeGuiBackend(ComputerBackend):
     """Thread-safe fake backend recording call ordering and simulating slow exec/GUI ops."""
 
@@ -692,11 +707,7 @@ class TestAutoRoutingAndHandoffAndHelpers(unittest.TestCase):
             # Control dir ACL validator rejects world/Users-accessible dir and accepts sealed dir!
             ctrl_dir = root / "sessions"
             ctrl_dir.mkdir()
-            subprocess.run(
-                ["icacls", str(ctrl_dir), "/inheritance:r", "/grant:r", "BUILTIN\\Administrators:(OI)(CI)F", "NT AUTHORITY\\SYSTEM:(OI)(CI)F", f"{os.environ.get('USERNAME', 'Administrator')}:(OI)(CI)F"],
-                capture_output=True,
-                check=True,
-            )
+            seal_control_fixture(ctrl_dir)
             assert_control_dir_sealed_from_user(ctrl_dir, "AgyDesktopAgent")
             subprocess.run(
                 ["icacls", str(ctrl_dir), "/grant", "BUILTIN\\Users:(OI)(CI)RX"],
@@ -731,11 +742,7 @@ class TestAutoRoutingAndHandoffAndHelpers(unittest.TestCase):
             root = Path(tmp)
             sessions = root / "sessions"
             sessions.mkdir()
-            subprocess.run(
-                ["icacls", str(sessions), "/inheritance:r", "/grant:r", "BUILTIN\\Administrators:(OI)(CI)F", "NT AUTHORITY\\SYSTEM:(OI)(CI)F", f"{os.environ.get('USERNAME', 'Administrator')}:(OI)(CI)F"],
-                capture_output=True,
-                check=True,
-            )
+            seal_control_fixture(sessions)
             cs = ChildSessionBackend(computer_id="unit_cs", shared_root=str(root), password="dummy", launch_mode="auto")
 
             # Interactive preview MUST require sync_agent=True!

@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 if os.name == "nt":
+    from test_ci_v4_hardening import seal_control_fixture
     from agy_computer.rpc_client import JsonRpcTcpClient
     from agy_computer.sandbox_backend import IsolatedSandboxBackend
     from agy_computer.win32_utils import (
@@ -174,11 +175,7 @@ class TestWindowsIsolation(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="agy_isolation_acl_") as tmp:
             sessions = Path(tmp).resolve() / "sessions"
             sessions.mkdir()
-            subprocess.run([
-                "icacls", str(sessions), "/inheritance:r", "/grant:r",
-                "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F",
-                f"{os.environ['USERNAME']}:(OI)(CI)F",
-            ], check=True, capture_output=True)
+            seal_control_fixture(sessions)
             assert_control_dir_sealed_from_user(sessions, "")
             record = sessions / "record.json"
             record.write_text('{"fixture":true}', encoding="utf-8")

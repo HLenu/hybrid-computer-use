@@ -27,7 +27,7 @@ _leaked_timeout_lock = threading.Lock()
 _leaked_timeout_threads = 0
 
 COMPUTER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,20}$")
+USERNAME_RE = re.compile(r"[A-Za-z0-9._-]{1,20}")
 _WIN_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -655,7 +655,7 @@ def safe_download_file_from_workspace(
 
 
 def validate_username(username: str) -> str:
-    if not isinstance(username, str) or not USERNAME_RE.match(username):
+    if not isinstance(username, str) or not USERNAME_RE.fullmatch(username):
         raise ValueError(
             f"Invalid Windows username {username!r}. Must match ^[A-Za-z0-9._-]{{1,20}}$."
         )
@@ -747,7 +747,7 @@ def run_with_timeout(fn: Callable[[], _T], timeout_sec: float) -> Tuple[bool, An
 
 
 def find_user_sessions_checked(username: str, active_only: bool = False) -> Tuple[bool, List[Dict[str, Any]]]:
-    """Enumerate WTS sessions (>1) matching username exactly. Returns (api_ok, matches)."""
+    """Enumerate WTS sessions (>1) of the named local account. Return (api_ok, matches)."""
     wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
     wts.WTSEnumerateSessionsW.argtypes = [
         wintypes.HANDLE,
@@ -773,34 +773,42 @@ def find_user_sessions_checked(username: str, active_only: bool = False) -> Tupl
     if not wts.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(p_info), ctypes.byref(count)):
         return False, []
 
+    def query_text(session_id: int, info_class: int) -> Optional[str]:
+        buf = ctypes.c_void_p()
+        nbytes = wintypes.DWORD()
+        if not wts.WTSQuerySessionInformationW(None, session_id, info_class, ctypes.byref(buf), ctypes.byref(nbytes)):
+            return None
+        try:
+            return ctypes.wstring_at(buf.value) if buf.value else ""
+        finally:
+            wts.WTSFreeMemory(buf)
+
     matches: List[Dict[str, Any]] = []
-    target_lower = username.lower()
+    target = username.casefold()
+    machine = os.environ["COMPUTERNAME"].casefold()
     try:
         for i in range(int(count.value)):
             entry = p_info[i]
             sid = int(entry.SessionId)
             state = int(entry.State)
-            if sid <= 1 or sid >= 65000:
+            if sid <= 1 or sid >= 65000 or (active_only and state != 0):
                 continue
-            if active_only and state != 0:
+            user = query_text(sid, 5)  # WTSUserName
+            if not user or user.casefold() != target:
                 continue
-            buf = ctypes.c_void_p()
-            nbytes = wintypes.DWORD(0)
-            if wts.WTSQuerySessionInformationW(None, sid, 5, ctypes.byref(buf), ctypes.byref(nbytes)):  # 5 = WTSUserName
-                try:
-                    user = ctypes.wstring_at(buf.value) if buf.value else ""
-                finally:
-                    wts.WTSFreeMemory(buf)
-                if user.lower() == target_lower:
-                    matches.append(
-                        {
-                            "sessionId": sid,
-                            "username": user,
-                            "state": state,
-                            "stateName": _WTS_STATE_NAMES.get(state, str(state)),
-                            "winStation": entry.pWinStationName or "",
-                        }
-                    )
+            domain = query_text(sid, 7)  # WTSDomainName
+            if domain is None:
+                return False, []
+            if domain.casefold() == machine:
+                matches.append(
+                    {
+                        "sessionId": sid,
+                        "username": user,
+                        "state": state,
+                        "stateName": _WTS_STATE_NAMES.get(state, str(state)),
+                        "winStation": entry.pWinStationName or "",
+                    }
+                )
     finally:
         wts.WTSFreeMemory(p_info)
     return True, matches
@@ -1044,6 +1052,7 @@ def _verify_control_acl(handle: int, path: Path, username: str, *, agent_read_on
     advapi32.GetAce.argtypes = [pointer, wintypes.DWORD, ctypes.POINTER(pointer)]
     advapi32.EqualSid.argtypes = [pointer, pointer]
     advapi32.IsWellKnownSid.argtypes = [pointer, ctypes.c_int]
+    advapi32.ConvertSidToStringSidW.argtypes = [pointer, ctypes.POINTER(pointer)]
 
     # Use the process token's actual account SID, independent of environment variables.
     token = wintypes.HANDLE()
@@ -1081,9 +1090,10 @@ def _verify_control_acl(handle: int, path: Path, username: str, *, agent_read_on
                              or advapi32.IsWellKnownSid(sid, 22)  # LocalSystem
                              or advapi32.IsWellKnownSid(sid, 26)))  # Builtin Administrators
 
-    def reject() -> None:
+    def reject(reason: str) -> None:
         raise PermissionError(
-            f"Unsealed owner or ACL on {path}. Re-run scripts\\setup_agent_env.ps1 to seal the control plane."
+            f"Unsealed owner or ACL on {path}: {reason}. "
+            "Re-run scripts\\setup_agent_env.ps1 to seal the control plane."
         )
 
     owner, dacl, sd = pointer(), pointer(), pointer()
@@ -1092,13 +1102,15 @@ def _verify_control_acl(handle: int, path: Path, username: str, *, agent_read_on
     if status:
         raise ctypes.WinError(status)
     try:
-        if not dacl.value or not is_trusted(owner.value):
-            reject()
+        if not dacl.value:
+            reject("missing DACL")
+        if not is_trusted(owner.value):
+            reject("unexpected owner")
         control, revision = wintypes.WORD(), wintypes.DWORD()
         if not advapi32.GetSecurityDescriptorControl(sd, ctypes.byref(control), ctypes.byref(revision)):
             raise ctypes.WinError(ctypes.get_last_error())
         if require_protected and not control.value & 0x1000:  # SE_DACL_PROTECTED
-            reject()
+            reject("DACL inheritance is enabled")
         acl_info = _ACL_SIZE_INFORMATION()
         if not advapi32.GetAclInformation(dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -1110,7 +1122,7 @@ def _verify_control_acl(handle: int, path: Path, username: str, *, agent_read_on
             if header.AceType == 1:  # ACCESS_DENIED_ACE_TYPE
                 continue
             if header.AceType != 0:  # Reject grants that use any other ACE layout.
-                reject()
+                reject(f"unsupported ACE type {header.AceType}")
             sid = ace.value + 8
             if is_trusted(sid):
                 continue
@@ -1118,7 +1130,13 @@ def _verify_control_acl(handle: int, path: Path, username: str, *, agent_read_on
             if (agent_read_only and agent_sid is not None and advapi32.EqualSid(sid, agent_sid)
                     and not header.AceFlags & 0x0F and not mask & ~0x001200A9):  # ReadAndExecute + Synchronize
                 continue
-            reject()
+            sid_text = pointer()
+            if advapi32.ConvertSidToStringSidW(sid, ctypes.byref(sid_text)):
+                try:
+                    reject(f"unexpected allow ACE for {ctypes.wstring_at(sid_text.value)}")
+                finally:
+                    kernel32.LocalFree(sid_text)
+            reject("unexpected allow ACE")
     finally:
         kernel32.LocalFree(sd)
 
