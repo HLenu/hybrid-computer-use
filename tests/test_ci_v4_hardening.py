@@ -15,6 +15,9 @@ Verifies (without requiring Child Session provisioning or elevated rights):
 
 from __future__ import annotations
 
+import csv
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -52,6 +55,29 @@ from agy_computer.win32_utils import (
     terminate_process_pid,
     wait_process_exit,
 )
+
+
+def seal_control_fixture(directory: Path) -> None:
+    """Install the protected allowlist without depending on the runner's inherited ACL."""
+    account = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+    _, sid = next(csv.reader(account.splitlines()))
+    descriptor = ctypes.c_void_p()
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+    ]
+    advapi.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    sddl = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})"
+    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not advapi.SetFileSecurityW(str(directory), 0x80000004, descriptor):  # protected DACL
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        local_free = ctypes.windll.kernel32.LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free.restype = ctypes.c_void_p
+        local_free(descriptor)
 
 
 class _FakeGuiBackend(ComputerBackend):
@@ -692,11 +718,7 @@ class TestAutoRoutingAndHandoffAndHelpers(unittest.TestCase):
             # Control dir ACL validator rejects world/Users-accessible dir and accepts sealed dir!
             ctrl_dir = root / "sessions"
             ctrl_dir.mkdir()
-            subprocess.run(
-                ["icacls", str(ctrl_dir), "/inheritance:r", "/grant:r", "BUILTIN\\Administrators:(OI)(CI)F", "NT AUTHORITY\\SYSTEM:(OI)(CI)F", f"{os.environ.get('USERNAME', 'Administrator')}:(OI)(CI)F"],
-                capture_output=True,
-                check=True,
-            )
+            seal_control_fixture(ctrl_dir)
             assert_control_dir_sealed_from_user(ctrl_dir, "AgyDesktopAgent")
             subprocess.run(
                 ["icacls", str(ctrl_dir), "/grant", "BUILTIN\\Users:(OI)(CI)RX"],
@@ -731,11 +753,7 @@ class TestAutoRoutingAndHandoffAndHelpers(unittest.TestCase):
             root = Path(tmp)
             sessions = root / "sessions"
             sessions.mkdir()
-            subprocess.run(
-                ["icacls", str(sessions), "/inheritance:r", "/grant:r", "BUILTIN\\Administrators:(OI)(CI)F", "NT AUTHORITY\\SYSTEM:(OI)(CI)F", f"{os.environ.get('USERNAME', 'Administrator')}:(OI)(CI)F"],
-                capture_output=True,
-                check=True,
-            )
+            seal_control_fixture(sessions)
             cs = ChildSessionBackend(computer_id="unit_cs", shared_root=str(root), password="dummy", launch_mode="auto")
 
             # Interactive preview MUST require sync_agent=True!

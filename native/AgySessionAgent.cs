@@ -464,17 +464,21 @@ class AgySessionAgent
         catch { return -1; }
     }
 
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(IntPtr token, int infoClass, out int value, int size, out int returned);
+
     static bool IsCurrentUserAdmin()
     {
-        try
+        using (var id = WindowsIdentity.GetCurrent())
         {
-            using (var id = WindowsIdentity.GetCurrent())
-            {
-                var p = new WindowsPrincipal(id);
-                return p.IsInRole(WindowsBuiltInRole.Administrator);
-            }
+            var principal = new WindowsPrincipal(id);
+            if (principal.IsInRole(WindowsBuiltInRole.Administrator)) return true;
+
+            int elevationType, size;
+            if (!GetTokenInformation(id.Token, 18, out elevationType, sizeof(int), out size))
+                throw new InvalidOperationException("Unable to verify Child Session token elevation.");
+            return elevationType == 3; // TokenElevationTypeLimited: filtered administrator token
         }
-        catch { return false; }
     }
 
     static void StartCursorOverlayThread()
@@ -1858,7 +1862,7 @@ class AgySessionAgent
     static bool ReportAgentReady(int controlPort, string token, string nonce, int actualPort)
     {
         if (controlPort <= 0 || string.IsNullOrEmpty(nonce) || actualPort <= 0) return false;
-        for (int attempt = 0; attempt < 5; attempt++)
+        for (int attempt = 0; attempt < 30; attempt++)
         {
             try
             {
@@ -1888,7 +1892,11 @@ class AgySessionAgent
                         };
                         w.WriteLine(GetJson().Serialize(req));
                         string line = ReadBoundedLine(c, r, 65536, 2000, 2000);
-                        if (!string.IsNullOrEmpty(line) && line.Contains("\"ok\":true")) return true;
+                        if (!string.IsNullOrEmpty(line))
+                        {
+                            var reply = GetJson().Deserialize<Dictionary<string, object>>(line);
+                            if (reply != null && GetBool(reply, "ok", false)) return true;
+                        }
                     }
                 }
             }
@@ -2172,7 +2180,7 @@ class AgySessionAgent
     static void Main(string[] args)
     {
         SetProcessDPIAware();
-        if (args.Length < 2) return;
+        if (args.Length < 2 || _cachedIsAdmin) return;
 
         bool createdNew;
         using (var singleInstance = new Mutex(true, "Local\\AgySessionAgent_SingleInstance", out createdNew))

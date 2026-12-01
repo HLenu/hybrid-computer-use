@@ -26,12 +26,11 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 from .backend import ComputerBackend
 from .win32_utils import (
     acquire_exclusive_lock_file,
-    assert_no_reparse_segments,
     atomic_write_json,
-    is_path_within,
     reject_unsafe_path_syntax,
     release_exclusive_lock_file,
     resolve_bin_dir,
+    resolve_verified_workspace_directory,
     resolve_verified_workspace_root,
     safe_download_file_from_workspace,
     safe_upload_file_to_workspace,
@@ -345,13 +344,7 @@ class IsolatedSandboxBackend(ComputerBackend):
             reject_unsafe_path_syntax(working_dir, "working_dir", allow_absolute=True)
             raw_wd = Path(working_dir)
             cand_wd = raw_wd if raw_wd.is_absolute() else (ws_root / raw_wd)
-            assert_no_reparse_segments(ws_root, cand_wd, allow_missing_tail=False)
-            resolved_wd = cand_wd.resolve()
-            if not is_path_within(resolved_wd, ws_root, allow_equal=True):
-                raise ValueError(
-                    f"Path traversal blocked: working_dir {working_dir!r} escapes sandbox workspace {ws_root}"
-                )
-            eff_work_dir = str(resolved_wd)
+            eff_work_dir = str(resolve_verified_workspace_directory(ws_root, cand_wd))
         else:
             eff_work_dir = str(ws_root)
 

@@ -24,12 +24,13 @@ from .win32_utils import (
     get_process_creation_time,
     is_process_alive,
     logoff_session_bounded,
+    read_sealed_control_json,
     resolve_bin_dir,
     resolve_verified_workspace_root,
     safe_download_file_from_workspace,
     safe_upload_file_to_workspace,
     terminate_process_pid,
-    validate_computer_id,
+    validate_sandbox_computer_id,
     validate_username,
     wait_process_exit,
     wait_user_sessions_logged_off,
@@ -208,7 +209,7 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
         logoff_timeout_sec: float = 20.0,
         allowed_download_roots: Optional[Sequence[str | Path]] = None,
     ):
-        self.computer_id = validate_computer_id(computer_id)
+        self.computer_id = validate_sandbox_computer_id(computer_id)
         self.width = width
         self.height = height
         self.launch_mode = launch_mode
@@ -267,7 +268,7 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
         agent_port: int,
         control_port: int,
         agent_token: str,
-        control_token: Optional[str] = None,
+        control_token: str,
     ) -> None:
         if self._rpc is not None:
             try:
@@ -296,11 +297,12 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
         )
         self._ctrl_rpc = JsonRpcTcpClient(
             control_port,
-            control_token or agent_token,
+            control_token,
             timeout=10.0,
             pool_size=1,
             on_call_start=self._on_activity_start,
             on_call_end=self._on_activity_end,
+            authenticate_peer=True,
         )
 
     def _ensure_legacy_user(self) -> bool:
@@ -367,6 +369,7 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
             raise FileNotFoundError(f"Native binary missing: {host_exe}. Run native/build.ps1 first.")
 
         if self.launch_mode == "auto":
+            assert_control_dir_sealed_from_user(self.shared_root, self.username, agent_read_only=True)
             assert_control_dir_sealed_from_user(self.sessions_dir, self.username)
         resolve_verified_workspace_root(
             self.workspace_dir,
@@ -438,10 +441,7 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
         self._control_token = control_token
         self._make_rpc_clients(self._agent_port, self._control_port, self._token, self._control_token)
 
-        initial_agent_port = self._agent_port
         ping_deadline = time.time() + 20.0
-        rebind_at = time.time() + 6.0
-        rebound = False
         ping_info: Optional[Dict[str, Any]] = None
         while time.time() < ping_deadline:
             if self._agent_port == 0 or self._rpc is None:
@@ -461,41 +461,12 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
                         pass
             if self._rpc is not None:
                 try:
-                    ping_info = self._rpc.call("ping", timeout=2.0, track_activity=False)
-                    break
+                    result = self._rpc.call("ping", timeout=2.0, track_activity=False)
+                    if self._is_expected_agent(result, self._session_id):
+                        ping_info = result
+                        break
                 except Exception:
-                    # Self-heal if find_free_port() TOCTOU caused nonzero agentPort to be occupied during cold logon
-                    if (
-                        initial_agent_port > 0
-                        and not rebound
-                        and self.launch_mode == "auto"
-                        and time.time() >= rebind_at
-                        and self._ctrl_rpc is not None
-                    ):
-                        try:
-                            st = self._ctrl_rpc.call("status", timeout=1.5, track_activity=False)
-                            if st.get("connected"):
-                                new_port = find_free_port(exclude={self._control_port or 0, self._agent_port or 0})
-                                self._ctrl_rpc.call(
-                                    "updateAgent",
-                                    {
-                                        "agentPort": new_port,
-                                        "token": self._token,
-                                        "workspaceDir": str(self.workspace_dir),
-                                    },
-                                    timeout=2.0,
-                                    track_activity=False,
-                                )
-                                self._agent_port = new_port
-                                self._make_rpc_clients(
-                                    self._agent_port,
-                                    self._control_port,
-                                    self._token,
-                                    self._control_token,
-                                )
-                                rebound = True
-                        except Exception:
-                            pass
+                    pass
             time.sleep(0.2)
 
         if ping_info is None:
@@ -614,20 +585,15 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
             "remainingSessions": [],
         }
         if do_logoff:
-            logged_sids: set[int] = set()
-            if known_sid is not None and known_sid > 1 and rem() > 0.1:
-                completed, api_ok = logoff_session_bounded(known_sid, timeout_sec=min(3.0, rem()))
-                if completed and api_ok:
-                    logged_sids.add(known_sid)
-            if not logged_sids and rem() > 0.1:
+            if rem() > 0.1:
                 probe_ok, sessions = find_user_sessions_bounded(self.username, timeout_sec=min(2.0, rem()))
                 if probe_ok:
                     for sess in sessions:
                         sid = int(sess["sessionId"])
-                        if sid not in logged_sids and sess["state"] not in (7, 8, 9) and rem() > 0.1:
-                            completed, api_ok = logoff_session_bounded(sid, timeout_sec=min(2.5, rem()))
-                            if completed and api_ok:
-                                logged_sids.add(sid)
+                        if known_sid is not None and sid != known_sid:
+                            continue
+                        if sess["state"] not in (7, 8, 9) and rem() > 0.1:
+                            logoff_session_bounded(sid, timeout_sec=min(3.0, rem()))
 
             # Wait within the SAME total deadline (tolerating 360tray 10-15s delay without exceeding budget!)
             logoff_info = wait_user_sessions_logged_off(self.username, timeout_sec=rem())
@@ -648,10 +614,10 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
         rec: Optional[Dict[str, Any]] = None
         if self.active_session_file.exists():
             try:
-                rec = json.loads(self.active_session_file.read_text(encoding="utf-8"))
+                rec = read_sealed_control_json(self.active_session_file, self.username)
             except Exception:
                 rec = None
-        if rec is not None:
+        if rec is not None and rec.get("computerId") == self.computer_id and rec.get("username", "").casefold() == self.username.casefold():
             tok = rec.get("token", "")
             ctrl_tok = rec.get("controlToken") or ""
             if not ctrl_tok or ctrl_tok == tok:
@@ -660,7 +626,7 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
             if self._rpc is None and rec.get("agentPort") and tok:
                 self._rpc = JsonRpcTcpClient(int(rec["agentPort"]), tok, timeout=2.0)
             if self._ctrl_rpc is None and rec.get("controlPort") and ctrl_tok:
-                self._ctrl_rpc = JsonRpcTcpClient(int(rec["controlPort"]), ctrl_tok, timeout=3.0)
+                self._ctrl_rpc = JsonRpcTcpClient(int(rec["controlPort"]), ctrl_tok, timeout=3.0, authenticate_peer=True)
             # Only restore hostPid when hostCreationTime is also present to prevent PID-reuse termination.
             if self._host_pid is None and rec.get("hostPid") and rec.get("hostCreationTime") is not None:
                 self._host_pid = int(rec["hostPid"])
@@ -722,12 +688,17 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
         """Attach in ~20-50ms to an already-running background ChildSession host for this computer_id."""
         if self.launch_mode != "auto" or not self.active_session_file.exists():
             return None
-        # Validate control-plane ACL before trusting persisted session state (let PermissionError propagate!).
-        assert_control_dir_sealed_from_user(self.sessions_dir, self.username)
+        # Reject unsafe records before opening any saved endpoint.
+        try:
+            rec = read_sealed_control_json(self.active_session_file, self.username)
+        except FileNotFoundError:
+            return None
+        except json.JSONDecodeError:
+            self.active_session_file.unlink(missing_ok=True)
+            return None
         rpc: Optional[JsonRpcTcpClient] = None
         ctrl: Optional[JsonRpcTcpClient] = None
         try:
-            rec = json.loads(self.active_session_file.read_text(encoding="utf-8"))
             if rec.get("username", "").lower() != self.username.lower():
                 return None
             if rec.get("computerId", "default") != self.computer_id:
@@ -755,16 +726,18 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
                 ctrl_tok,
                 timeout=10.0,
                 pool_size=1,
+                authenticate_peer=True,
                 on_call_start=self._on_activity_start,
                 on_call_end=self._on_activity_end,
             )
             st = ctrl.call("status", timeout=1.5, track_activity=False)
-            if not st.get("connected"):
+            if (not st.get("connected") or st.get("sessionId") != rec.get("sessionId")
+                    or st.get("agentPort") != rec.get("agentPort")):
                 rpc.close()
                 ctrl.close()
                 return None
             ping = rpc.call("ping", timeout=1.5, track_activity=False)
-            if ping.get("inputDesktop", "").lower() != "default":
+            if not self._is_expected_agent(ping, rec.get("sessionId")) or ping.get("inputDesktop", "").lower() != "default":
                 rpc.close()
                 ctrl.close()
                 return None
@@ -806,6 +779,14 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
             except OSError:
                 pass
             return None
+
+    def _is_expected_agent(self, ping: Dict[str, Any], session_id: Optional[int]) -> bool:
+        return (
+            session_id is not None
+            and ping.get("sessionId") == session_id
+            and str(ping.get("user", "")).casefold() == self.username.casefold()
+            and ping.get("isAdmin") is False
+        )
 
     def _save_active_session(self) -> None:
         if self.launch_mode != "auto" or self._host_pid is None or self._agent_port is None:
@@ -973,13 +954,13 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
                     return default_guard
                 ping_warm: Optional[Dict[str, Any]] = None
                 try:
-                    rec = json.loads(self.active_session_file.read_text(encoding="utf-8"))
+                    rec = read_sealed_control_json(self.active_session_file, self.username)
                     ctrl_port = int(rec.get("controlPort") or 0)
                     tok = rec.get("token") or ""
                     ctrl_tok = rec.get("controlToken") or ""
                     if ctrl_port <= 0 or not ctrl_tok or ctrl_tok == tok:
                         return default_guard
-                    tmp_ctrl = JsonRpcTcpClient(ctrl_port, ctrl_tok, timeout=probe_timeout_sec, pool_size=0)
+                    tmp_ctrl = JsonRpcTcpClient(ctrl_port, ctrl_tok, timeout=probe_timeout_sec, pool_size=0, authenticate_peer=True)
                     try:
                         st = tmp_ctrl.call("status", timeout=probe_timeout_sec, track_activity=False)
                     finally:

@@ -88,6 +88,7 @@ pip install .             # 2. standard install (or `pip install --user .`, or `
 - **Packaging:** `pip install .` (including `--user`) installs `bin\*.exe` into `share/agy_computer/bin` and resolves them via distribution metadata (`resolve_bin_dir()`), so `agy-computer-mcp` works outside the repository root just like `pip install -e .`. Optional override: `AGY_COMPUTER_BIN_DIR`.
 - 3. Register the server in your MCP client (below). `sandbox` works immediately; for `child_session` run **once** from an elevated PowerShell: `.\scripts\setup_agent_env.ps1` (creates a standard, non-admin `AgyDesktopAgent` user; revert with `.\scripts\cleanup_agent_env.ps1`).
 - **Upgrading from v0.3.0 to v0.4.0:** re-run elevated `.\scripts\setup_agent_env.ps1` once so `sessions\` and `sandbox\` are ACL-sealed from `AgyDesktopAgent` (v0.4.0 enforces this before persisting `controlToken`).
+- **Upgrading Child Session helpers:** end any kept-alive session before switching binaries, then rebuild and install the native and Python components together. The host and Python client perform a new control authentication handshake.
 
 ## Connect your client
 

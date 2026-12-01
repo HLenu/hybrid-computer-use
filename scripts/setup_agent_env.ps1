@@ -50,17 +50,29 @@ $rawPass = "Agy!" + [Convert]::ToBase64String($bytes).Replace('+','a').Replace('
 $secPass = ConvertTo-SecureString $rawPass -AsPlainText -Force
 
 $existing = Get-LocalUser -Name $Username -ErrorAction SilentlyContinue
+$currentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+if ($existing) {
+    if ($existing.SID -eq $currentIdentity.User -or [int]($existing.SID.Value.Split('-')[-1]) -lt 1000) {
+        throw "Use a separate non-built-in local account for the agent."
+    }
+    $agent = $existing
+} else {
+    $agent = New-LocalUser -Name $Username -Password $secPass -FullName "Antigravity Desktop Agent" `
+        -Description "Antigravity isolated desktop agent (non-Admin)" `
+        -PasswordNeverExpires -UserMayNotChangePassword
+}
+$allowedAgentGroups = @('S-1-5-32-545', 'S-1-5-32-555')
+foreach ($group in Get-LocalGroup) {
+    $membership = Get-LocalGroupMember -SID $group.SID | Where-Object { $_.SID -eq $agent.SID }
+    if ($group.SID.Value -in $allowedAgentGroups) {
+        if (-not $membership) { Add-LocalGroupMember -SID $group.SID -Member $agent.SID }
+    } elseif ($membership) {
+        Remove-LocalGroupMember -SID $group.SID -Member $agent.SID -Confirm:$false
+    }
+}
 if ($existing) {
     Set-LocalUser -Name $Username -Password $secPass -PasswordNeverExpires $true -UserMayChangePassword $false
-    # Ensure NOT in Administrators
-    try { Remove-LocalGroupMember -Group "Administrators" -Member $Username -ErrorAction Stop } catch {}
-} else {
-    New-LocalUser -Name $Username -Password $secPass -FullName "Antigravity Desktop Agent" `
-        -Description "Antigravity isolated desktop agent (non-Admin)" `
-        -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
 }
-try { Add-LocalGroupMember -Group "Users" -Member $Username -ErrorAction Stop } catch {}
-try { Add-LocalGroupMember -Group "Remote Desktop Users" -Member $Username -ErrorAction Stop } catch {}
 Write-Output "[2/5] Standard user '$Username' ready (groups: Users + Remote Desktop Users ONLY, non-Admin)."
 
 # 3. Store password encrypted via DPAPI (CurrentUser scope — zero plaintext on disk)
@@ -80,37 +92,44 @@ Write-Output "[3/5] Credential encrypted with DPAPI (CurrentUser) -> $credFile"
 $workspaceDir = Join-Path $SharedRoot "workspace"
 $sessionsDir = Join-Path $SharedRoot "sessions"
 $sandboxDir = Join-Path $SharedRoot "sandbox"
-New-Item -ItemType Directory -Path $SharedRoot -Force | Out-Null
-New-Item -ItemType Directory -Path $workspaceDir -Force | Out-Null
-New-Item -ItemType Directory -Path $sessionsDir -Force | Out-Null
-New-Item -ItemType Directory -Path $sandboxDir -Force | Out-Null
+foreach ($directory in @($SharedRoot, $workspaceDir, $sessionsDir, $sandboxDir)) {
+    $item = New-Item -ItemType Directory -Path $directory -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "The runtime directory must be a regular directory: $directory"
+    }
+}
 
 $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
 $noInherit = [System.Security.AccessControl.InheritanceFlags]::None
 $prop = [System.Security.AccessControl.PropagationFlags]::None
 $allow = [System.Security.AccessControl.AccessControlType]::Allow
-$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$systemSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$administratorsSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 
 function Set-CleanDirAcl {
     param(
         [string]$Path,
         [System.Security.AccessControl.FileSystemAccessRule[]]$Rules
     )
-    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec = Get-Acl -LiteralPath $Path
     $sec.SetAccessRuleProtection($true, $false)
+    foreach ($rule in $sec.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
+        $sec.RemoveAccessRuleAll($rule)
+    }
+    $sec.SetOwner($currentIdentity.User)
     foreach ($r in $Rules) { $sec.AddAccessRule($r) }
-    Set-Acl -Path $Path -AclObject $sec
+    Set-Acl -LiteralPath $Path -AclObject $sec
 }
 
 $adminRules = @(
-    (New-Object System.Security.AccessControl.FileSystemAccessRule("NT AUTHORITY\SYSTEM", "FullControl", $inherit, $prop, $allow)),
-    (New-Object System.Security.AccessControl.FileSystemAccessRule("BUILTIN\Administrators", "FullControl", $inherit, $prop, $allow)),
-    (New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", $inherit, $prop, $allow))
+    (New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, "FullControl", $inherit, $prop, $allow)),
+    (New-Object System.Security.AccessControl.FileSystemAccessRule($administratorsSid, "FullControl", $inherit, $prop, $allow)),
+    (New-Object System.Security.AccessControl.FileSystemAccessRule($currentIdentity.User, "FullControl", $inherit, $prop, $allow))
 )
 
 # SharedRoot: agent user can only traverse/read non-inherited root (cannot write/delete or inherit into sessions/sandbox)
 $rootRules = $adminRules + @(
-    (New-Object System.Security.AccessControl.FileSystemAccessRule("$env:COMPUTERNAME\$Username", "ReadAndExecute", $noInherit, $prop, $allow))
+    (New-Object System.Security.AccessControl.FileSystemAccessRule($agent.SID, "ReadAndExecute", $noInherit, $prop, $allow))
 )
 Set-CleanDirAcl -Path $SharedRoot -Rules $rootRules
 
@@ -120,12 +139,13 @@ Set-CleanDirAcl -Path $sandboxDir -Rules $adminRules
 
 # Workspace: agent user has Modify strictly under workspace\
 $wsRules = $adminRules + @(
-    (New-Object System.Security.AccessControl.FileSystemAccessRule("$env:COMPUTERNAME\$Username", "Modify", $inherit, $prop, $allow))
+    (New-Object System.Security.AccessControl.FileSystemAccessRule($agent.SID, "Modify", $inherit, $prop, $allow))
 )
 Set-CleanDirAcl -Path $workspaceDir -Rules $wsRules
 
 # Ensure the agent user can read/execute the repo bin folder
-icacls (Join-Path $repoRoot "bin") /grant "${Username}:(OI)(CI)RX" /Q | Out-Null
+icacls (Join-Path $repoRoot "bin") /grant "*$($agent.SID.Value):(OI)(CI)RX" /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Failed to grant binary read/execute access to the agent account." }
 Write-Output "[4/5] ACL-hardened directories ready (root=RX-only, sessions/sandbox=sealed, workspace=Modify) -> $SharedRoot"
 
 # 5. Register ONE non-SYSTEM At-Logon Scheduled Task running as $Username (RunLevel=Limited)

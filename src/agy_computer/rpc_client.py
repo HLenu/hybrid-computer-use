@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
 import select
 import socket
 import threading
@@ -47,6 +50,7 @@ class JsonRpcTcpClient:
         on_call_end: Optional[Callable[[], None]] = None,
         pool_size: int = 2,
         max_line_bytes: int = 64 * 1024 * 1024,
+        authenticate_peer: bool = False,
     ):
         self.port = port
         self.token = token
@@ -58,6 +62,7 @@ class JsonRpcTcpClient:
         self._pool_lock = threading.Lock()
         self._pool: List[socket.socket] = []
         self._closed = False
+        self._authenticate_peer = authenticate_peer
 
     def _acquire_sock(self, timeout: float) -> Tuple[socket.socket, bool]:
         with self._pool_lock:
@@ -102,70 +107,68 @@ class JsonRpcTcpClient:
             except OSError:
                 pass
 
-    def _call_once(self, method: str, payload_bytes: bytes, deadline: float, eff_timeout: float) -> Tuple[Dict[str, Any], bool]:
-        rem = deadline - time.monotonic()
-        if rem <= 0.0:
-            raise TimeoutError(f"RPC '{method}' exceeded total deadline ({eff_timeout:.2f}s) before acquire")
-        sock, reused_from_pool = self._acquire_sock(rem)
+    def _exchange(self, sock: socket.socket, payload: bytes, deadline: float, max_bytes: int) -> Dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("RPC exchange exceeded its deadline")
+        sock.settimeout(remaining)
+        sock.sendall(payload)
+
+        response = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("RPC exchange exceeded its deadline")
+            sock.settimeout(remaining)
+            chunk = sock.recv(min(65536, max_bytes + 1))
+            if not chunk:
+                raise _EmptyResponseError("Incomplete RPC response (missing newline)")
+            response.extend(chunk)
+            if len(response) > max_bytes:
+                raise ValueError(f"RPC response exceeded max_line_bytes ({max_bytes})")
+            if b"\n" in chunk:
+                break
+        if response.index(b"\n") != len(response) - 1:
+            raise RuntimeError("RPC protocol desync: trailing bytes after first LF")
+        raw = response[:-1].decode("utf-8").strip()
+        if not raw:
+            raise _EmptyResponseError("Empty RPC response")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("RPC response must be a JSON object")
+        return parsed
+
+    def _verify_peer(self, sock: socket.socket, deadline: float) -> None:
+        nonce = secrets.token_hex(32)
+        challenge = {"method": "authenticate", "params": {"nonce": nonce}}
+        reply = self._exchange(sock, (json.dumps(challenge) + "\n").encode("ascii"), deadline, 2048)
+        result = reply.get("result")
+        proof = result.get("proof") if isinstance(result, dict) else None
+        message = f"agy-control-v1|{self.port}|{nonce}".encode("ascii")
+        expected = hmac.new(self.token.encode("utf-8"), message, hashlib.sha256).hexdigest()
+        if reply.get("ok") is not True or not isinstance(proof, str) or not proof.isascii() or not hmac.compare_digest(proof, expected):
+            raise PermissionError("Host control listener failed authentication")
+
+    def _call_once(self, payload_bytes: bytes, deadline: float) -> Dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("RPC call exceeded its deadline before connecting")
+        sock, reused_from_pool = self._acquire_sock(remaining)
         healthy = False
         try:
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                raise TimeoutError(f"RPC '{method}' exceeded total deadline ({eff_timeout:.2f}s) during connect")
-            sock.settimeout(rem)
-            sock.sendall(payload_bytes)
-
-            chunks: List[bytes] = []
-            total_bytes = 0
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    raise TimeoutError(f"RPC '{method}' exceeded total deadline ({eff_timeout:.2f}s)")
-                sock.settimeout(rem)
-                try:
-                    buf = sock.recv(65536)
-                except socket.timeout as exc:
-                    raise TimeoutError(f"RPC '{method}' exceeded total deadline ({eff_timeout:.2f}s)") from exc
-                if not buf:
-                    break
-                total_bytes += len(buf)
-                if total_bytes > self._max_line_bytes:
-                    raise ValueError(
-                        f"RPC '{method}' response exceeded max_line_bytes ({self._max_line_bytes})"
-                    )
-                chunks.append(buf)
-                if b"\n" in buf:
-                    break
-
-            raw_bytes = b"".join(chunks)
-            if not raw_bytes:
-                raise _EmptyResponseError(f"Empty response from agent for method '{method}'")
-
-            lf_idx = raw_bytes.find(b"\n")
-            if lf_idx == -1:
-                raise _EmptyResponseError(f"Incomplete response (missing newline) from agent for method '{method}'")
-            if lf_idx != len(raw_bytes) - 1:
-                raise RuntimeError(f"Protocol desync in '{method}': trailing bytes after first LF")
-
-            raw = raw_bytes[:lf_idx].decode("utf-8").strip()
-            if not raw:
-                raise _EmptyResponseError(f"Empty response from agent for method '{method}'")
-
-            resp = json.loads(raw)
+            if self._authenticate_peer and not reused_from_pool:
+                self._verify_peer(sock, deadline)
+            response = self._exchange(sock, payload_bytes, deadline, self._max_line_bytes)
             healthy = True
-            return resp, reused_from_pool
+            return response
         except Exception as exc:
-            # Attach whether this socket was reused so caller can decide on idempotent retry.
             setattr(exc, "_agi_reused_from_pool", reused_from_pool)
             raise
         finally:
             if healthy:
                 self._release_sock(sock)
             else:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                sock.close()
 
     def call(
         self,
@@ -188,7 +191,7 @@ class JsonRpcTcpClient:
         try:
             for attempt in range(2):
                 try:
-                    resp, _ = self._call_once(method, payload_bytes, deadline, eff_timeout)
+                    resp = self._call_once(payload_bytes, deadline)
                     break
                 except TimeoutError:
                     raise
