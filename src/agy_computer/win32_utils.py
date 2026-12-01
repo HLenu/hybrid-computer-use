@@ -173,10 +173,38 @@ def is_reparse_point(path: Path) -> bool:
     return attrs is not None and bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _expand_short_names_no_follow(path: Path) -> Path:
+    """Expand Windows 8.3 short names (e.g. RUNNER~1) without resolving symlinks or junctions."""
+    abs_p = Path(os.path.abspath(str(path)))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetLongPathNameW.restype = wintypes.DWORD
+
+    # Walk up until we find an existing prefix so GetLongPathNameW can expand 8.3 components even if tail is missing.
+    tail: List[str] = []
+    cur = abs_p
+    while True:
+        if get_win32_file_attributes(cur) is not None:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = int(kernel32.GetLongPathNameW(str(cur), buf, len(buf)))
+            if n >= len(buf):
+                buf = ctypes.create_unicode_buffer(n + 4)
+                n = int(kernel32.GetLongPathNameW(str(cur), buf, len(buf)))
+            expanded = Path(buf.value) if n > 0 else cur
+            for part in reversed(tail):
+                expanded = expanded / part
+            return expanded
+        parent = cur.parent
+        if parent == cur:
+            return abs_p
+        tail.append(cur.name)
+        cur = parent
+
+
 def assert_no_reparse_segments(root: Path, target: Path, *, allow_missing_tail: bool = False) -> None:
     """Verify neither root nor any path segment between root and target is a symlink/junction."""
-    r = Path(os.path.abspath(str(root)))
-    t = Path(os.path.abspath(str(target)))
+    r = _expand_short_names_no_follow(root)
+    t = _expand_short_names_no_follow(target)
     if is_reparse_point(r):
         raise ValueError(f"Symlink/reparse point blocked at root: {r}")
     if not is_path_within(t, r, allow_equal=True):
@@ -224,13 +252,15 @@ def resolve_verified_workspace_root(
     create: bool = False,
 ) -> Path:
     """Verify workspace_root (and segments from trusted_parent) contain NO reparse points BEFORE resolving."""
-    raw_ws = Path(os.path.abspath(str(workspace_root)))
+    raw_ws = _expand_short_names_no_follow(workspace_root)
     if trusted_parent is not None:
-        raw_anchor = Path(os.path.abspath(str(trusted_parent)))
+        raw_anchor = _expand_short_names_no_follow(trusted_parent)
         if is_reparse_point(raw_anchor):
             raise ValueError(f"Symlink/reparse point blocked at trusted anchor: {raw_anchor}")
         if create:
             raw_anchor.mkdir(parents=True, exist_ok=True)
+            raw_anchor = _expand_short_names_no_follow(raw_anchor)
+            raw_ws = _expand_short_names_no_follow(workspace_root)
         anchor_canon = raw_anchor.resolve()
         if not is_path_within(raw_ws, raw_anchor, allow_equal=True):
             raise ValueError(

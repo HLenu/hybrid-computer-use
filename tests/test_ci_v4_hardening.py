@@ -665,6 +665,30 @@ class TestAutoRoutingAndHandoffAndHelpers(unittest.TestCase):
             finally:
                 subprocess.run(["cmd", "/c", "rmdir", str(ws_junction)], capture_output=True)
 
+            # Mixed Windows 8.3 short path trusted_parent + long workspace_root MUST work cleanly (CI RUNNER~1 case)!
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+            k32.GetShortPathNameW.restype = wintypes.DWORD
+            real_ws = ws_parent / "long_computer_workspace"
+            real_ws.mkdir()
+            sbuf = ctypes.create_unicode_buffer(512)
+            slen = k32.GetShortPathNameW(str(ws_parent), sbuf, len(sbuf))
+            short_parent = Path(sbuf.value) if slen > 0 else ws_parent
+            up_short = safe_upload_file_to_workspace(real_ws.resolve(), str(host_file), "short_ok.txt", trusted_parent=short_parent)
+            self.assertTrue(up_short["ok"])
+            dl_short_dest = root / "short_dl.txt"
+            dl_short = safe_download_file_from_workspace(
+                real_ws.resolve(),
+                "short_ok.txt",
+                str(dl_short_dest),
+                protected_dirs=[],
+                trusted_parent=short_parent,
+            )
+            self.assertTrue(dl_short["ok"])
+            self.assertEqual(dl_short_dest.read_text(encoding="utf-8"), "HELLO")
+
             # Control dir ACL validator rejects world/Users-accessible dir and accepts sealed dir!
             ctrl_dir = root / "sessions"
             ctrl_dir.mkdir()
