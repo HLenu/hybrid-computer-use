@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
+from functools import lru_cache
 import importlib.metadata
 import json
 import msvcrt
+import ntpath
 import os
 import re
 import secrets
@@ -23,12 +26,13 @@ _T = TypeVar("_T")
 _leaked_timeout_lock = threading.Lock()
 _leaked_timeout_threads = 0
 
-COMPUTER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+COMPUTER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,20}$")
 _WIN_RESERVED_NAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
+    | {f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "¹²³"}
 )
 _FILE_ATTRIBUTE_DIRECTORY = 0x10
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -37,6 +41,10 @@ _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
 _FILE_LIST_DIRECTORY = 0x00000001
+_FILE_READ_ATTRIBUTES = 0x00000080
+_DELETE = 0x00010000
+_READ_CONTROL = 0x00020000
+_SYNCHRONIZE = 0x00100000
 _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_WRITE = 0x00000002
 _OPEN_EXISTING = 3
@@ -102,7 +110,7 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
 
 
 def validate_computer_id(computer_id: str) -> str:
-    if not isinstance(computer_id, str) or not COMPUTER_ID_RE.match(computer_id):
+    if not isinstance(computer_id, str) or not COMPUTER_ID_RE.fullmatch(computer_id):
         raise ValueError(
             f"Invalid computer_id {computer_id!r}. Must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$."
         )
@@ -138,90 +146,185 @@ def is_path_within(child: Path, root: Path, allow_equal: bool = False) -> bool:
 def reject_unsafe_path_syntax(raw_path: str, label: str, allow_absolute: bool) -> None:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError(f"{label} must be a non-empty path.")
-    if "\x00" in raw_path:
-        raise ValueError(f"{label} contains illegal NUL byte.")
-    if raw_path.startswith("\\\\") or raw_path.startswith("//"):
-        raise ValueError(f"{label} must not be a UNC/network path: {raw_path!r}")
-    if allow_absolute and len(raw_path) >= 2 and raw_path[1] == ":" and raw_path[0].isalpha():
-        if ":" in raw_path[2:]:
-            raise ValueError(f"{label} contains illegal colon / alternate data stream: {raw_path!r}")
-    else:
-        if ":" in raw_path:
-            raise ValueError(f"{label} contains illegal drive/colon syntax: {raw_path!r}")
+    separator = '\\'
+    drive, tail = ntpath.splitdrive(raw_path.replace("/", separator))
+    if drive or tail.startswith(separator):
+        if not (allow_absolute and re.fullmatch(r"[A-Za-z]:", drive) and tail.startswith(separator)):
+            raise ValueError(f"{label} must be relative or a fully qualified local drive path: {raw_path!r}")
+    for part in tail.split(separator):
+        if part in ("", "."):
+            continue
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if (part.endswith((".", " ")) or stem in _WIN_RESERVED_NAMES
+                or any(c in '<>:"|?*' or ord(c) < 32 for c in part)):
+            raise ValueError(f"{label} contains an unsafe Windows path component: {part!r}")
 
 
 def _normalize_win32_final_path(path_str: str) -> Path:
-    if path_str.startswith("\\\\?\\UNC\\"):
-        path_str = "\\\\" + path_str[8:]
-    elif path_str.startswith("\\\\?\\"):
-        path_str = path_str[4:]
-    return Path(path_str.rstrip("\\"))
+    prefix = '\\\\?\\'
+    if path_str.startswith(prefix):
+        path_str = path_str[len(prefix):]
+    if not re.match(r"[A-Za-z]:", path_str):
+        raise ValueError(f"Expected a local DOS drive path, got {path_str!r}")
+    return Path(path_str)
 
 
-def get_win32_file_attributes(path: Path) -> Optional[int]:
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", wintypes.LPWSTR),
+    ]
+
+
+class _OBJECT_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.ULONG),
+        ("RootDirectory", wintypes.HANDLE),
+        ("ObjectName", ctypes.POINTER(_UNICODE_STRING)),
+        ("Attributes", wintypes.ULONG),
+        ("SecurityDescriptor", wintypes.LPVOID),
+        ("SecurityQualityOfService", wintypes.LPVOID),
+    ]
+
+
+class _IO_STATUS_BLOCK(ctypes.Structure):
+    _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
+
+class _FILE_RENAME_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("ReplaceIfExists", ctypes.c_ubyte),
+        ("RootDirectory", wintypes.HANDLE),
+        ("FileNameLength", wintypes.ULONG),
+        ("FileName", wintypes.WCHAR * 1),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _file_apis():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
-    kernel32.GetFileAttributesW.restype = wintypes.DWORD
-    attrs = int(kernel32.GetFileAttributesW(str(path)))
-    if attrs == _INVALID_FILE_ATTRIBUTES:
-        return None
-    return attrs
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtCreateFile.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE), wintypes.ULONG, ctypes.POINTER(_OBJECT_ATTRIBUTES),
+        ctypes.POINTER(_IO_STATUS_BLOCK), wintypes.LPVOID, wintypes.ULONG, wintypes.ULONG,
+        wintypes.ULONG, wintypes.ULONG, wintypes.LPVOID, wintypes.ULONG,
+    ]
+    ntdll.NtCreateFile.restype = wintypes.LONG
+    ntdll.NtSetInformationFile.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_IO_STATUS_BLOCK), wintypes.LPVOID,
+        wintypes.ULONG, ctypes.c_int,
+    ]
+    ntdll.NtSetInformationFile.restype = wintypes.LONG
+    ntdll.RtlNtStatusToDosError.argtypes = [wintypes.LONG]
+    ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
+    return kernel32, ntdll
 
 
-def is_reparse_point(path: Path) -> bool:
-    attrs = get_win32_file_attributes(path)
-    return attrs is not None and bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+def _open_relative(parent: int, name: str, access: int, share: int, *, create: bool = False,
+                   directory: bool = False) -> int:
+    # A single component relative to a directory handle never reparses an ancestor.
+    if not name or name in (".", "..") or any(c in name for c in "\\/\x00:"):
+        raise ValueError(f"Invalid Windows path component: {name!r}")
+    ntdll = _file_apis()[1]
+    name_buf = ctypes.create_unicode_buffer(name)
+    name_len = len(name.encode("utf-16-le"))
+    unicode_name = _UNICODE_STRING(name_len, name_len + 2, ctypes.cast(name_buf, wintypes.LPWSTR))
+    attrs = _OBJECT_ATTRIBUTES(
+        ctypes.sizeof(_OBJECT_ATTRIBUTES), parent, ctypes.pointer(unicode_name),
+        0x40,  # OBJ_CASE_INSENSITIVE
+    )
+    handle = wintypes.HANDLE()
+    options = 0x00200020  # FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+    if directory and create:
+        options |= 0x1  # FILE_DIRECTORY_FILE
+    status = ntdll.NtCreateFile(
+        ctypes.byref(handle), access | _SYNCHRONIZE, ctypes.byref(attrs),
+        ctypes.byref(_IO_STATUS_BLOCK()), None, 0, share,
+        2 if create else 1,  # FILE_CREATE / FILE_OPEN
+        options, None, 0,
+    )
+    if status < 0:
+        error = ntdll.RtlNtStatusToDosError(status)
+        if error in (2, 3):
+            raise FileNotFoundError(f"Path component does not exist: {name}")
+        raise ctypes.WinError(error)
+    return handle.value
 
 
-def _expand_short_names_no_follow(path: Path) -> Path:
-    """Expand Windows 8.3 short names (e.g. RUNNER~1) without resolving symlinks or junctions."""
-    abs_p = Path(os.path.abspath(str(path)))
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-    kernel32.GetLongPathNameW.restype = wintypes.DWORD
-
-    # Walk up until we find an existing prefix so GetLongPathNameW can expand 8.3 components even if tail is missing.
-    tail: List[str] = []
-    cur = abs_p
-    while True:
-        if get_win32_file_attributes(cur) is not None:
-            buf = ctypes.create_unicode_buffer(1024)
-            n = int(kernel32.GetLongPathNameW(str(cur), buf, len(buf)))
-            if n >= len(buf):
-                buf = ctypes.create_unicode_buffer(n + 4)
-                n = int(kernel32.GetLongPathNameW(str(cur), buf, len(buf)))
-            expanded = Path(buf.value) if n > 0 else cur
-            for part in reversed(tail):
-                expanded = expanded / part
-            return expanded
-        parent = cur.parent
-        if parent == cur:
-            return abs_p
-        tail.append(cur.name)
-        cur = parent
+def _file_info(handle: int) -> _BY_HANDLE_FILE_INFORMATION:
+    kernel32 = _file_apis()[0]
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return info
 
 
-def assert_no_reparse_segments(root: Path, target: Path, *, allow_missing_tail: bool = False) -> None:
-    """Verify neither root nor any path segment between root and target is a symlink/junction."""
-    r = _expand_short_names_no_follow(root)
-    t = _expand_short_names_no_follow(target)
-    if is_reparse_point(r):
-        raise ValueError(f"Symlink/reparse point blocked at root: {r}")
-    if not is_path_within(t, r, allow_equal=True):
-        raise ValueError(f"Path traversal blocked: {t} escapes boundary {r}")
-    if os.path.normcase(str(t)) == os.path.normcase(str(r)):
-        return
-    rel_parts = t.relative_to(r).parts
-    cur = r
-    for part in rel_parts:
-        cur = cur / part
-        attrs = get_win32_file_attributes(cur)
-        if attrs is None:
-            if allow_missing_tail:
-                continue
-            return
+def _same_filesystem_subtree(child: Path, root: Path) -> bool:
+    # Both names come from filesystem handles. Keep actual component case on
+    # volumes with per-directory case sensitivity.
+    return child.parts[:len(root.parts)] == root.parts
+
+
+def _walk_directory(path: Path, pins: ExitStack, *, create: bool = False,
+                    before_create: Optional[Callable[[Path], None]] = None) -> Tuple[int, Path]:
+    """Walk and pin a local DOS path from the volume root, opening one component at a time."""
+    reject_unsafe_path_syntax(str(path), "directory", allow_absolute=True)
+    path = Path(os.path.abspath(path))
+    kernel32 = _file_apis()[0]
+    share = _FILE_SHARE_READ | _FILE_SHARE_WRITE
+    access = _FILE_LIST_DIRECTORY | _FILE_READ_ATTRIBUTES | _READ_CONTROL
+    handle = kernel32.CreateFileW(
+        path.anchor, access, share, None, _OPEN_EXISTING,
+        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None,
+    )
+    if not handle or handle == _INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    pins.callback(kernel32.CloseHandle, handle)
+    parts = path.parts[1:]
+    for index, part in enumerate(parts):
+        try:
+            child = _open_relative(handle, part, access, share)
+        except FileNotFoundError:
+            if not create:
+                raise
+            if before_create is not None:
+                before_create(get_final_path_by_handle(handle).joinpath(*parts[index:]))
+            child = _open_relative(handle, part, access, share,
+                                   create=True, directory=True)
+        pins.callback(kernel32.CloseHandle, child)
+        attrs = _file_info(child).dwFileAttributes
         if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Symlink/reparse point escape blocked: {cur}")
+            raise ValueError(f"Symlink/reparse point blocked at directory: {part}")
+        if not attrs & _FILE_ATTRIBUTE_DIRECTORY:
+            raise ValueError(f"Path component is not a directory: {part}")
+        handle = child
+    return handle, get_final_path_by_handle(handle)
+
+
+def _pin_workspace(workspace_root: Path, trusted_parent: Optional[Path], pins: ExitStack,
+                   *, create: bool = False) -> Tuple[int, Path]:
+    anchor = trusted_parent if trusted_parent is not None else workspace_root.parent
+    _, anchor_canon = _walk_directory(anchor, pins, create=create)
+
+    def verify_boundary(candidate: Path) -> None:
+        if not _same_filesystem_subtree(candidate, anchor_canon):
+            raise ValueError(f"Workspace {candidate} is outside trusted parent anchor {anchor_canon}")
+
+    handle, workspace = _walk_directory(workspace_root, pins, create=create, before_create=verify_boundary)
+    verify_boundary(workspace)
+    return handle, workspace
 
 
 def get_final_path_by_handle(handle: int) -> Path:
@@ -235,13 +338,11 @@ def get_final_path_by_handle(handle: int) -> Path:
     kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
     buf = ctypes.create_unicode_buffer(1024)
     n = int(kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), _VOLUME_NAME_DOS))
-    if n == 0:
-        raise OSError(ctypes.get_last_error(), "GetFinalPathNameByHandleW failed")
     if n >= len(buf):
-        buf = ctypes.create_unicode_buffer(n + 4)
+        buf = ctypes.create_unicode_buffer(n + 1)
         n = int(kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), _VOLUME_NAME_DOS))
-        if n == 0:
-            raise OSError(ctypes.get_last_error(), "GetFinalPathNameByHandleW retry failed")
+    if not 0 < n < len(buf):
+        raise ctypes.WinError(ctypes.get_last_error())
     return _normalize_win32_final_path(buf.value)
 
 
@@ -251,145 +352,18 @@ def resolve_verified_workspace_root(
     trusted_parent: Optional[Path] = None,
     create: bool = False,
 ) -> Path:
-    """Verify workspace_root (and segments from trusted_parent) contain NO reparse points BEFORE resolving."""
-    raw_ws = _expand_short_names_no_follow(workspace_root)
-    if trusted_parent is not None:
-        raw_anchor = _expand_short_names_no_follow(trusted_parent)
-        if is_reparse_point(raw_anchor):
-            raise ValueError(f"Symlink/reparse point blocked at trusted anchor: {raw_anchor}")
-        if create:
-            raw_anchor.mkdir(parents=True, exist_ok=True)
-            raw_anchor = _expand_short_names_no_follow(raw_anchor)
-            raw_ws = _expand_short_names_no_follow(workspace_root)
-        anchor_canon = raw_anchor.resolve()
-        if not is_path_within(raw_ws, raw_anchor, allow_equal=True):
-            raise ValueError(
-                f"Workspace {raw_ws} is outside trusted parent anchor {raw_anchor}"
-            )
-        assert_no_reparse_segments(raw_anchor, raw_ws, allow_missing_tail=create)
-        if create:
-            rel_parts = raw_ws.relative_to(raw_anchor).parts
-            cur = raw_anchor
-            for part in rel_parts:
-                cur = cur / part
-                if is_reparse_point(cur):
-                    raise ValueError(f"Symlink/reparse point blocked at workspace root: {cur}")
-                cur.mkdir(exist_ok=True)
-                if is_reparse_point(cur):
-                    raise ValueError(f"Symlink/reparse point blocked at workspace root: {cur}")
-    else:
-        parent = raw_ws.parent
-        if is_reparse_point(parent):
-            raise ValueError(f"Symlink/reparse point blocked at workspace parent: {parent}")
-        if is_reparse_point(raw_ws):
-            raise ValueError(f"Symlink/reparse point blocked at workspace root: {raw_ws}")
-        if create:
-            raw_ws.mkdir(parents=True, exist_ok=True)
-            if is_reparse_point(raw_ws):
-                raise ValueError(f"Symlink/reparse point blocked at workspace root: {raw_ws}")
-        anchor_canon = parent.resolve()
-
-    # Open workspace_root itself without following reparse points and confirm canonical handle path.
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.GetFileInformationByHandle.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
-    ]
-    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    h_ws = kernel32.CreateFileW(
-        str(raw_ws),
-        _FILE_LIST_DIRECTORY,
-        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
-        None,
-        _OPEN_EXISTING,
-        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
-        None,
-    )
-    if not h_ws or h_ws == _INVALID_HANDLE_VALUE:
-        err = ctypes.get_last_error()
-        if err in (2, 3):
-            raise FileNotFoundError(f"Workspace directory not found: {raw_ws}")
-        raise OSError(err, f"Unable to open workspace directory: {raw_ws}")
-    try:
-        info = _BY_HANDLE_FILE_INFORMATION()
-        if not kernel32.GetFileInformationByHandle(h_ws, ctypes.byref(info)):
-            raise OSError(ctypes.get_last_error(), "GetFileInformationByHandle failed on workspace")
-        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Symlink/reparse point blocked at workspace root: {raw_ws}")
-        if not (info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY):
-            raise ValueError(f"Workspace root is not a directory: {raw_ws}")
-        ws_canon = get_final_path_by_handle(h_ws)
-        if not is_path_within(ws_canon, anchor_canon, allow_equal=True):
-            raise ValueError(
-                f"Workspace escape blocked: {raw_ws} resolves to {ws_canon}, outside anchor {anchor_canon}"
-            )
-        return ws_canon
-    finally:
-        kernel32.CloseHandle(h_ws)
+    """Return the handle-canonical workspace name for callers that do no I/O through it."""
+    with ExitStack() as pins:
+        _, workspace = _pin_workspace(workspace_root, trusted_parent, pins, create=create)
+        return workspace
 
 
-def _open_pinned_directory_handle(ws_canon: Path, dir_path: Path) -> Tuple[int, Path]:
-    """Open dir_path WITHOUT FILE_SHARE_DELETE so NTFS blocks concurrent rename/deletion of dir_path or ancestors."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.GetFileInformationByHandle.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
-    ]
-    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    h_dir = kernel32.CreateFileW(
-        str(dir_path),
-        _FILE_LIST_DIRECTORY,
-        _FILE_SHARE_READ | _FILE_SHARE_WRITE,  # Intentionally omit FILE_SHARE_DELETE to pin directory against rename!
-        None,
-        _OPEN_EXISTING,
-        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
-        None,
-    )
-    if not h_dir or h_dir == _INVALID_HANDLE_VALUE:
-        raise OSError(ctypes.get_last_error(), f"Unable to pin upload destination directory: {dir_path}")
-    try:
-        info = _BY_HANDLE_FILE_INFORMATION()
-        if not kernel32.GetFileInformationByHandle(h_dir, ctypes.byref(info)):
-            raise OSError(ctypes.get_last_error(), "GetFileInformationByHandle failed on upload directory")
-        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Symlink/reparse point escape blocked at upload directory: {dir_path}")
-        if not (info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY):
-            raise ValueError(f"Upload parent path is not a directory: {dir_path}")
-        final_dir = get_final_path_by_handle(h_dir)
-        if not is_path_within(final_dir, ws_canon, allow_equal=True):
-            raise ValueError(
-                f"Upload directory escape blocked: {final_dir} is outside workspace {ws_canon}"
-            )
-        return int(h_dir), final_dir
-    except Exception:
-        kernel32.CloseHandle(h_dir)
-        raise
+def resolve_verified_workspace_directory(workspace: Path, directory: Path) -> Path:
+    with ExitStack() as pins:
+        _, final_directory = _walk_directory(directory, pins)
+        if not _same_filesystem_subtree(final_directory, workspace):
+            raise ValueError(f"Path traversal blocked: {directory} escapes workspace {workspace}")
+        return final_directory
 
 
 def open_verified_regular_file_for_read(
@@ -398,75 +372,37 @@ def open_verified_regular_file_for_read(
     *,
     trusted_parent: Optional[Path] = None,
 ) -> Tuple[int, Path, int]:
-    """TOCTOU-safe open of a regular, non-reparse, single-link file strictly inside workspace_root.
+    """Open a regular single-link file under pinned directories; the caller owns the returned fd."""
+    kernel32 = _file_apis()[0]
+    with ExitStack() as pins:
+        _, workspace = _pin_workspace(workspace_root, trusted_parent, pins)
+        if not candidate.is_absolute():
+            candidate = workspace / candidate
+        parent, final_parent = _walk_directory(candidate.parent, pins)
+        if not _same_filesystem_subtree(final_parent, workspace):
+            raise ValueError(f"Path traversal blocked: {candidate} escapes workspace {workspace}")
+        handle = _open_relative(parent, candidate.name, _GENERIC_READ, _FILE_SHARE_READ)
+        transferred = False
+        try:
+            info = _file_info(handle)
+            _require_regular_single_link(info, candidate)
+            final_path = get_final_path_by_handle(handle)
+            byte_size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+            transferred = True
+            return fd, final_path, byte_size
+        finally:
+            if not transferred:
+                kernel32.CloseHandle(handle)
 
-    Returns (os_fd, canonical_path, byte_size). Caller owns and must close os_fd.
-    """
-    ws_canon = resolve_verified_workspace_root(
-        workspace_root,
-        trusted_parent=trusted_parent,
-        create=False,
-    )
-    assert_no_reparse_segments(ws_canon, candidate, allow_missing_tail=False)
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.GetFileInformationByHandle.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
-    ]
-    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    h_file = kernel32.CreateFileW(
-        str(candidate),
-        _GENERIC_READ,
-        _FILE_SHARE_READ,
-        None,
-        _OPEN_EXISTING,
-        _FILE_FLAG_OPEN_REPARSE_POINT,
-        None,
-    )
-    if not h_file or h_file == _INVALID_HANDLE_VALUE:
-        err = ctypes.get_last_error()
-        if err in (2, 3):  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
-            raise FileNotFoundError(f"Sandbox file not found: {candidate}")
-        raise OSError(err, f"Unable to open sandbox file: {candidate}")
-
-    transferred = False
-    try:
-        info = _BY_HANDLE_FILE_INFORMATION()
-        if not kernel32.GetFileInformationByHandle(h_file, ctypes.byref(info)):
-            raise OSError(ctypes.get_last_error(), "GetFileInformationByHandle failed")
-        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Symlink/reparse point download blocked: {candidate}")
-        if info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY:
-            raise ValueError(f"Refusing to download directory: {candidate}")
-        if info.nNumberOfLinks > 1:
-            raise ValueError(f"Hard-linked file download blocked (links={info.nNumberOfLinks}): {candidate}")
-
-        final_path = get_final_path_by_handle(h_file)
-        if not is_path_within(final_path, ws_canon):
-            raise ValueError(
-                f"Path escape blocked: opened handle resolves to {final_path}, outside workspace {ws_canon}"
-            )
-        byte_size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
-        fd = msvcrt.open_osfhandle(h_file, os.O_RDONLY | os.O_BINARY)
-        transferred = True
-        return fd, final_path, byte_size
-    finally:
-        if not transferred:
-            kernel32.CloseHandle(h_file)
+def _require_regular_single_link(info: _BY_HANDLE_FILE_INFORMATION, path: Path) -> None:
+    if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Symlink/reparse point blocked: {path}")
+    if info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY:
+        raise ValueError(f"Expected a regular file: {path}")
+    if info.nNumberOfLinks != 1:
+        raise ValueError(f"Hard-linked file blocked (links={info.nNumberOfLinks}): {path}")
 
 
 def acquire_exclusive_lock_file(lock_path: Path) -> int:
@@ -603,56 +539,51 @@ def resolve_bin_dir(bin_dir: Optional[str | Path] = None) -> Path:
     return repo_bin
 
 
-def _verify_existing_upload_target_safe(target: Path) -> None:
-    """If upload target already exists, confirm it is a regular single-link non-reparse file."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.GetFileInformationByHandle.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
-    ]
-    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    h_dst = kernel32.CreateFileW(
-        str(target),
-        _GENERIC_READ,
-        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
-        None,
-        _OPEN_EXISTING,
-        _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS,
-        None,
-    )
-    if not h_dst or h_dst == _INVALID_HANDLE_VALUE:
-        err = ctypes.get_last_error()
-        if err in (2, 3):
-            return
-        if is_reparse_point(target):
-            raise ValueError(f"Refusing to overwrite symlink/reparse point in workspace: {target}")
-        return
+def _write_transfer(parent: int, destination: Path, source) -> int:
+    """Copy into a new file and install it by handle in the verified directory."""
+    kernel32, ntdll = _file_apis()
     try:
-        info = _BY_HANDLE_FILE_INFORMATION()
-        if kernel32.GetFileInformationByHandle(h_dst, ctypes.byref(info)):
-            if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError(f"Refusing to overwrite symlink/reparse point in workspace: {target}")
-            if info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY:
-                raise ValueError(f"Refusing to overwrite directory in workspace: {target}")
-            if info.nNumberOfLinks > 1:
-                raise ValueError(
-                    f"Refusing to overwrite hard-linked file in workspace (links={info.nNumberOfLinks}): {target}"
-                )
-    finally:
-        kernel32.CloseHandle(h_dst)
+        existing = _open_relative(parent, destination.name, _FILE_READ_ATTRIBUTES, _FILE_SHARE_READ | _FILE_SHARE_WRITE)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            _require_regular_single_link(_file_info(existing), destination)
+        finally:
+            kernel32.CloseHandle(existing)
+
+    handle = _open_relative(parent, f".agy_transfer_{secrets.token_hex(16)}.tmp",
+                            _GENERIC_WRITE | _DELETE, 0, create=True)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY | os.O_NOINHERIT)
+    except Exception:
+        kernel32.CloseHandle(handle)
+        raise
+    with os.fdopen(fd, "wb") as output:
+        try:
+            shutil.copyfileobj(source, output, length=65536)
+            written = output.tell()
+            output.flush()
+            # FILE_RENAME_INFORMATION has a variable-length UTF-16 name. The
+            # kernel replaces only the destination directory entry, by name.
+            name = destination.name.encode("utf-16-le")
+            offset = _FILE_RENAME_INFORMATION.FileName.offset
+            buf = ctypes.create_string_buffer(max(ctypes.sizeof(_FILE_RENAME_INFORMATION), offset + len(name)))
+            rename = _FILE_RENAME_INFORMATION.from_buffer(buf)
+            rename.ReplaceIfExists = 1
+            rename.RootDirectory = parent
+            rename.FileNameLength = len(name)
+            ctypes.memmove(ctypes.addressof(buf) + offset, name, len(name))
+            status = ntdll.NtSetInformationFile(handle, ctypes.byref(_IO_STATUS_BLOCK()),
+                                               buf, len(buf), 10)  # FileRenameInformation
+            if status < 0:
+                raise ctypes.WinError(ntdll.RtlNtStatusToDosError(status))
+            return written
+        except BaseException:
+            delete = ctypes.c_ubyte(1)
+            ntdll.NtSetInformationFile(handle, ctypes.byref(_IO_STATUS_BLOCK()),
+                                       ctypes.byref(delete), ctypes.sizeof(delete), 13)  # FileDispositionInformation
+            raise
 
 
 def safe_upload_file_to_workspace(
@@ -662,86 +593,27 @@ def safe_upload_file_to_workspace(
     *,
     trusted_parent: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """TOCTOU-safe upload of a host file into an isolated workspace directory."""
+    """Copy a host file into the verified workspace."""
     reject_unsafe_path_syntax(host_path, "host_path", allow_absolute=True)
     src = Path(host_path).resolve()
-    if not src.is_file():
-        raise FileNotFoundError(f"Host file not found: {src}")
+    dest_name = dest_name or src.name
+    reject_unsafe_path_syntax(dest_name, "dest_name", allow_absolute=False)
+    with ExitStack() as pins, src.open("rb") as source:
+        _, workspace = _pin_workspace(workspace_root, trusted_parent, pins, create=True)
+        relative = Path(dest_name)
+        if not relative.name or dest_name.endswith(("/", "\\")):
+            raise ValueError("dest_name must name a file.")
 
-    ws_root = resolve_verified_workspace_root(
-        workspace_root,
-        trusted_parent=trusted_parent,
-        create=True,
-    )
-    if dest_name:
-        reject_unsafe_path_syntax(dest_name, "dest_name", allow_absolute=False)
-        rel = Path(dest_name)
-        if rel.is_absolute() or ".." in rel.parts:
-            raise ValueError(f"Path traversal blocked in dest_name: {dest_name!r}")
-        raw_dst = ws_root / rel
-    else:
-        raw_dst = ws_root / src.name
+        def verify_destination(candidate: Path) -> None:
+            if not _same_filesystem_subtree(candidate, workspace):
+                raise ValueError(f"Upload destination escapes workspace: {candidate}")
 
-    assert_no_reparse_segments(ws_root, raw_dst, allow_missing_tail=True)
-    dst = raw_dst.resolve()
-    if not is_path_within(dst, ws_root):
-        raise ValueError(
-            f"Path traversal blocked: upload destination {dst} escapes workspace {ws_root}"
-        )
-    if is_reparse_point(dst):
-        raise ValueError(f"Refusing to overwrite symlink/reparse point in workspace: {dst}")
-
-    # Create intermediate subdirectories one segment at a time while verifying no reparse points appear.
-    rel_parent_parts = dst.parent.relative_to(ws_root).parts
-    cur_dir = ws_root
-    for part in rel_parent_parts:
-        cur_dir = cur_dir / part
-        if is_reparse_point(cur_dir):
-            raise ValueError(f"Symlink/reparse point escape blocked: {cur_dir}")
-        cur_dir.mkdir(exist_ok=True)
-        if is_reparse_point(cur_dir):
-            raise ValueError(f"Symlink/reparse point escape blocked: {cur_dir}")
-
-    # Pin the verified destination directory handle (NO FILE_SHARE_DELETE) across temp creation and replace!
-    h_dir, pinned_dir = _open_pinned_directory_handle(ws_root, dst.parent)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    final_dst = pinned_dir / dst.name
-    tmp_dst = pinned_dir / f".agy_up_{os.getpid()}_{secrets.token_hex(4)}.tmp"
-    written = 0
-    try:
-        fd_tmp = os.open(
-            str(tmp_dst),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY,
-            0o600,
-        )
-        with os.fdopen(fd_tmp, "wb") as dst_fh:
-            with open(src, "rb") as src_fh:
-                while True:
-                    chunk = src_fh.read(65536)
-                    if not chunk:
-                        break
-                    dst_fh.write(chunk)
-                    written += len(chunk)
-        _verify_existing_upload_target_safe(final_dst)
-        os.replace(tmp_dst, final_dst)
-    except Exception:
-        try:
-            if tmp_dst.exists():
-                tmp_dst.unlink()
-        except OSError:
-            pass
-        raise
-    finally:
-        kernel32.CloseHandle(h_dir)
-
-    return {
-        "ok": True,
-        "hostPath": str(src),
-        "agentPath": str(final_dst),
-        "bytes": written,
-    }
+        parent, directory = _walk_directory(workspace / relative.parent, pins,
+                                            create=True, before_create=verify_destination)
+        verify_destination(directory)
+        destination = directory / relative.name
+        written = _write_transfer(parent, destination, source)
+    return {"ok": True, "hostPath": str(src), "agentPath": str(destination), "bytes": written}
 
 
 def safe_download_file_from_workspace(
@@ -753,73 +625,33 @@ def safe_download_file_from_workspace(
     allowed_download_roots: Optional[Sequence[Path]] = None,
     trusted_parent: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """TOCTOU-safe export of a regular file strictly from workspace_root to host_dest."""
+    """Export a verified workspace file to a host directory that meets the download policy."""
     reject_unsafe_path_syntax(agent_path, "agent_path", allow_absolute=True)
     reject_unsafe_path_syntax(host_dest, "host_dest", allow_absolute=True)
+    dst = Path(os.path.abspath(host_dest))
+    if not dst.name or host_dest.endswith(("/", "\\")):
+        raise ValueError("host_dest must name a file.")
+    protected = [p.resolve() for p in protected_dirs]
+    allowed = None if allowed_download_roots is None else [p.resolve() for p in allowed_download_roots]
 
-    ws_root = resolve_verified_workspace_root(
-        workspace_root,
-        trusted_parent=trusted_parent,
-        create=False,
+    def verify_destination(directory: Path) -> None:
+        candidate = directory / dst.name
+        if allowed is not None and not any(_same_filesystem_subtree(candidate, root) and
+                                           candidate.parts != root.parts for root in allowed):
+            raise ValueError(f"Download destination {candidate} is outside allowed host roots.")
+        if any(is_path_within(candidate, root, allow_equal=True) for root in protected):
+            raise ValueError(f"Refusing to overwrite protected host path: {candidate}")
+
+    fd, final_src, _ = open_verified_regular_file_for_read(
+        workspace_root, Path(agent_path), trusted_parent=trusted_parent,
     )
-    raw_agent = Path(agent_path)
-    candidate = raw_agent if raw_agent.is_absolute() else (ws_root / raw_agent)
-
-    resolved_pre = candidate.resolve()
-    if not is_path_within(resolved_pre, ws_root):
-        raise ValueError(
-            f"Path traversal blocked: agent_path {agent_path!r} resolves to {resolved_pre}, "
-            f"outside workspace {ws_root}"
-        )
-
-    dst = Path(host_dest).resolve()
-    if allowed_download_roots is not None:
-        if not any(is_path_within(dst, Path(root).resolve()) for root in allowed_download_roots):
-            raise ValueError(f"Download destination {dst} is outside allowed host roots.")
-
-    for pdir in protected_dirs:
-        if is_path_within(dst, Path(pdir).resolve(), allow_equal=True):
-            raise ValueError(f"Refusing to overwrite protected host path: {dst}")
-
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, final_src, expected_size = open_verified_regular_file_for_read(
-        ws_root,
-        candidate,
-        trusted_parent=trusted_parent,
-    )
-    tmp_host = dst.parent / f".agy_dl_{os.getpid()}_{secrets.token_hex(4)}.tmp"
-    written = 0
-    fd_wrapped = False
-    try:
-        with os.fdopen(fd, "rb") as src_fh:
-            fd_wrapped = True
-            with open(tmp_host, "wb") as dst_fh:
-                while True:
-                    chunk = src_fh.read(65536)
-                    if not chunk:
-                        break
-                    dst_fh.write(chunk)
-                    written += len(chunk)
-        os.replace(tmp_host, dst)
-    except Exception:
-        if not fd_wrapped:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            if tmp_host.exists():
-                tmp_host.unlink()
-        except OSError:
-            pass
-        raise
-
-    return {
-        "ok": True,
-        "agentPath": str(final_src),
-        "hostPath": str(dst),
-        "bytes": written if written else expected_size,
-    }
+    with os.fdopen(fd, "rb") as source, ExitStack() as pins:
+        parent, directory = _walk_directory(dst.parent, pins, create=True,
+                                            before_create=verify_destination)
+        verify_destination(directory)
+        destination = directory / dst.name
+        written = _write_transfer(parent, destination, source)
+    return {"ok": True, "agentPath": str(final_src), "hostPath": str(destination), "bytes": written}
 
 
 def validate_username(username: str) -> str:
@@ -1186,137 +1018,138 @@ class _ACE_HEADER(ctypes.Structure):
     ]
 
 
-def assert_control_dir_sealed_from_user(control_dir: Path, username: str) -> None:
-    """Verify control_dir DACL grants NO access to the agent user, Users, Authenticated Users, or Everyone.
-
-    Prevents upgrading from v0.3.0 (where SharedRoot granted inheritable Modify to AgyDesktopAgent)
-    without re-running scripts\\setup_agent_env.ps1 to seal sessions\\ before storing controlToken.
-    """
-    if not control_dir.exists():
-        return
-    if is_reparse_point(control_dir):
-        raise PermissionError(f"Control directory must not be a symlink/reparse point: {control_dir}")
-
+def _verify_control_acl(handle: int, path: Path, username: str, *, agent_read_only: bool = False,
+                        require_protected: bool = True) -> None:
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel32.LocalFree.restype = ctypes.c_void_p
-
+    kernel32 = _file_apis()[0]
+    pointer = ctypes.c_void_p
+    size_pointer = ctypes.POINTER(wintypes.DWORD)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.LocalFree.argtypes = [pointer]
+    kernel32.LocalFree.restype = pointer
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, pointer, wintypes.DWORD, size_pointer]
     advapi32.LookupAccountNameW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.LPCWSTR,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.DWORD),
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPCWSTR, wintypes.LPCWSTR, pointer, size_pointer,
+        wintypes.LPWSTR, size_pointer, size_pointer,
     ]
-    advapi32.LookupAccountNameW.restype = wintypes.BOOL
-    advapi32.GetNamedSecurityInfoW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
+    advapi32.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(pointer), ctypes.POINTER(pointer), ctypes.POINTER(pointer),
+        ctypes.POINTER(pointer), ctypes.POINTER(pointer),
     ]
-    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
-    advapi32.GetAclInformation.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        wintypes.DWORD,
-    ]
-    advapi32.GetAclInformation.restype = wintypes.BOOL
-    advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
-    advapi32.GetAce.restype = wintypes.BOOL
-    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    advapi32.EqualSid.restype = wintypes.BOOL
-    advapi32.IsWellKnownSid.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-    advapi32.IsWellKnownSid.restype = wintypes.BOOL
+    advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes = [pointer, ctypes.POINTER(wintypes.WORD), size_pointer]
+    advapi32.GetAclInformation.argtypes = [pointer, pointer, wintypes.DWORD, ctypes.c_int]
+    advapi32.GetAce.argtypes = [pointer, wintypes.DWORD, ctypes.POINTER(pointer)]
+    advapi32.EqualSid.argtypes = [pointer, pointer]
+    advapi32.IsWellKnownSid.argtypes = [pointer, ctypes.c_int]
 
-    # Look up agent user SID if the local account exists (skip exact user SID if account is absent).
-    user_sid_buf = None
-    if username:
-        cb_sid = wintypes.DWORD(0)
-        cch_dom = wintypes.DWORD(0)
-        sid_use = wintypes.DWORD(0)
-        advapi32.LookupAccountNameW(None, username, None, ctypes.byref(cb_sid), None, ctypes.byref(cch_dom), ctypes.byref(sid_use))
-        if cb_sid.value > 0:
-            sid_buf = ctypes.create_string_buffer(cb_sid.value)
-            dom_buf = ctypes.create_unicode_buffer(max(1, cch_dom.value))
-            if advapi32.LookupAccountNameW(
-                None,
-                username,
-                sid_buf,
-                ctypes.byref(cb_sid),
-                dom_buf,
-                ctypes.byref(cch_dom),
-                ctypes.byref(sid_use),
-            ):
-                user_sid_buf = sid_buf
-
-    p_dacl = ctypes.c_void_p()
-    p_sd = ctypes.c_void_p()
-    status = int(
-        advapi32.GetNamedSecurityInfoW(
-            str(control_dir),
-            1,  # SE_FILE_OBJECT
-            4,  # DACL_SECURITY_INFORMATION
-            None,
-            None,
-            ctypes.byref(p_dacl),
-            None,
-            ctypes.byref(p_sd),
-        )
-    )
-    if status != 0:
-        raise OSError(status, f"GetNamedSecurityInfoW failed for control directory: {control_dir}")
-
+    # Use the process token's actual account SID, independent of environment variables.
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        if not p_dacl.value:
-            raise PermissionError(
-                f"Control directory {control_dir} has a NULL DACL (world-accessible). "
-                "Re-run scripts\\setup_agent_env.ps1 to seal control-plane directories."
-            )
-        acl_info = _ACL_SIZE_INFORMATION()
-        if not advapi32.GetAclInformation(
-            p_dacl,
-            ctypes.byref(acl_info),
-            ctypes.sizeof(_ACL_SIZE_INFORMATION),
-            2,  # AclSizeInformation
-        ):
-            raise OSError(ctypes.get_last_error(), f"GetAclInformation failed for {control_dir}")
-
-        for idx in range(int(acl_info.AceCount)):
-            p_ace = ctypes.c_void_p()
-            if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)) or not p_ace.value:
-                continue
-            hdr = _ACE_HEADER.from_address(p_ace.value)
-            # ACCESS_ALLOWED_ACE_TYPE == 0; SidStart sits immediately after ACE_HEADER (4 bytes) + ACCESS_MASK (4 bytes).
-            if hdr.AceType != 0:
-                continue
-            p_sid = ctypes.c_void_p(p_ace.value + 8)
-            exposed = False
-            if user_sid_buf is not None and advapi32.EqualSid(p_sid, ctypes.cast(user_sid_buf, ctypes.c_void_p)):
-                exposed = True
-            elif (
-                advapi32.IsWellKnownSid(p_sid, 27)  # WinBuiltinUsersSid (S-1-5-32-545)
-                or advapi32.IsWellKnownSid(p_sid, 17)  # WinAuthenticatedUserSid (S-1-5-11)
-                or advapi32.IsWellKnownSid(p_sid, 1)  # WinWorldSid / Everyone (S-1-1-0)
-            ):
-                exposed = True
-            if exposed:
-                raise PermissionError(
-                    f"Control directory {control_dir} grants access to agent user '{username}' or broad user group "
-                    "(legacy v0.3.0 inheritable ACL detected). Re-run scripts\\setup_agent_env.ps1 to seal "
-                    "control-plane directories before running v0.4.0."
-                )
+        count = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(count))  # TokenUser
+        token_user = ctypes.create_string_buffer(count.value)
+        if not advapi32.GetTokenInformation(token, 1, token_user, count, ctypes.byref(count)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        host_sid = pointer.from_buffer(token_user)
     finally:
-        if p_sd.value:
-            kernel32.LocalFree(p_sd)
+        kernel32.CloseHandle(token)
+
+    agent_sid = None
+    if username:
+        account = os.environ["COMPUTERNAME"] + "\\" + username
+        sid_len, domain_len, sid_use = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+        advapi32.LookupAccountNameW(None, account, None, ctypes.byref(sid_len),
+                                   None, ctypes.byref(domain_len), ctypes.byref(sid_use))
+        if sid_len.value:
+            agent_sid = ctypes.create_string_buffer(sid_len.value)
+            domain = ctypes.create_unicode_buffer(max(1, domain_len.value))
+            if not advapi32.LookupAccountNameW(None, account, agent_sid, ctypes.byref(sid_len),
+                                              domain, ctypes.byref(domain_len), ctypes.byref(sid_use)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if advapi32.EqualSid(host_sid, agent_sid):
+                raise PermissionError("The Child Session account must differ from the host account.")
+        elif agent_read_only or ctypes.get_last_error() != 1332:  # ERROR_NONE_MAPPED
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def is_trusted(sid: int) -> bool:
+        return bool(sid and (advapi32.EqualSid(sid, host_sid)
+                             or advapi32.IsWellKnownSid(sid, 22)  # LocalSystem
+                             or advapi32.IsWellKnownSid(sid, 26)))  # Builtin Administrators
+
+    def reject() -> None:
+        raise PermissionError(
+            f"Unsealed owner or ACL on {path}. Re-run scripts\\setup_agent_env.ps1 to seal the control plane."
+        )
+
+    owner, dacl, sd = pointer(), pointer(), pointer()
+    status = advapi32.GetSecurityInfo(handle, 1, 5, ctypes.byref(owner), None,
+                                     ctypes.byref(dacl), None, ctypes.byref(sd))  # File object, owner + DACL
+    if status:
+        raise ctypes.WinError(status)
+    try:
+        if not dacl.value or not is_trusted(owner.value):
+            reject()
+        control, revision = wintypes.WORD(), wintypes.DWORD()
+        if not advapi32.GetSecurityDescriptorControl(sd, ctypes.byref(control), ctypes.byref(revision)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if require_protected and not control.value & 0x1000:  # SE_DACL_PROTECTED
+            reject()
+        acl_info = _ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2):
+            raise ctypes.WinError(ctypes.get_last_error())
+        for index in range(acl_info.AceCount):
+            ace = pointer()
+            if not advapi32.GetAce(dacl, index, ctypes.byref(ace)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            header = _ACE_HEADER.from_address(ace.value)
+            if header.AceType == 1:  # ACCESS_DENIED_ACE_TYPE
+                continue
+            if header.AceType != 0:  # Reject grants that use any other ACE layout.
+                reject()
+            sid = ace.value + 8
+            if is_trusted(sid):
+                continue
+            mask = wintypes.DWORD.from_address(ace.value + 4).value
+            if (agent_read_only and agent_sid is not None and advapi32.EqualSid(sid, agent_sid)
+                    and not header.AceFlags & 0x0F and not mask & ~0x001200A9):  # ReadAndExecute + Synchronize
+                continue
+            reject()
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def assert_control_dir_sealed_from_user(control_dir: Path, username: str, *, agent_read_only: bool = False) -> None:
+    with ExitStack() as pins:
+        try:
+            handle, canonical = _walk_directory(control_dir, pins)
+        except ValueError as exc:
+            raise PermissionError(str(exc)) from exc
+        _verify_control_acl(handle, canonical, username, agent_read_only=agent_read_only)
+
+
+def read_sealed_control_json(path: Path, username: str) -> Dict[str, Any]:
+    kernel32 = _file_apis()[0]
+    with ExitStack() as pins:
+        parent, canonical = _walk_directory(path.parent, pins)
+        _verify_control_acl(parent, canonical, username)
+        handle = _open_relative(parent, path.name, _GENERIC_READ, _FILE_SHARE_READ)
+        try:
+            _require_regular_single_link(_file_info(handle), path)
+            _verify_control_acl(handle, path, username, require_protected=False)
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+        except BaseException:
+            kernel32.CloseHandle(handle)
+            raise
+        with os.fdopen(fd, encoding="utf-8") as source:
+            record = json.load(source)
+        if not isinstance(record, dict):
+            raise ValueError("Child Session record must be a JSON object.")
+        return record
 
 
 def is_process_alive(pid: int) -> bool:

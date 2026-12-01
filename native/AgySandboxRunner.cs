@@ -20,7 +20,7 @@ using Microsoft.Win32.SafeHandles;
 //
 // Security invariants (Fail-Fast, NEVER silently downgrades to non-isolated execution):
 //   1. Verifies TokenIsAppContainer == 1 and TokenAppContainerSid == expected SID BEFORE ResumeThread.
-//   2. Assigns suspended child process to JobObject BEFORE ResumeThread; terminates on any setup error.
+//   2. Places the child in its JobObject atomically at creation, even if the supervisor exits.
 //   3. Enforces KILL_ON_JOB_CLOSE, JOB_MEMORY, ACTIVE_PROCESS, DIE_ON_UNHANDLED_EXCEPTION, and IOCP kill-on-limit.
 //   4. Uses PROC_THREAD_ATTRIBUTE_HANDLE_LIST so ONLY child stdin/stdout/stderr pipe handles are inherited.
 //   5. Strips host environment variables and redirects TEMP/TMP/USERPROFILE/APPDATA inside sandboxDir.
@@ -46,6 +46,7 @@ class AgySandboxRunner
 
     const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
     const int PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009;
+    const int PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D;
 
     const int JobObjectBasicAccountingInformation = 1;
     const int JobObjectBasicUIRestrictions = 4;
@@ -84,12 +85,9 @@ class AgySandboxRunner
 
     const uint GENERIC_READ = 0x80000000;
     const uint FILE_SHARE_READ = 0x00000001;
-    const uint FILE_SHARE_WRITE = 0x00000002;
-    const uint FILE_SHARE_DELETE = 0x00000004;
     const uint OPEN_EXISTING = 3;
     const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
     const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
-    const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
     const uint VOLUME_NAME_DOS = 0x0;
 
     const uint STATUS_DLL_INIT_FAILED = 0xC0000142;
@@ -285,9 +283,6 @@ class AgySandboxRunner
     static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, uint len, out uint retLen);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -317,17 +312,14 @@ class AgySandboxRunner
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr hObject);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern uint GetFileAttributesW(string lpFileName);
+    [StructLayout(LayoutKind.Sequential)]
+    struct FILE_ATTRIBUTE_TAG_INFO { public uint Attributes, ReparseTag; }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(IntPtr handle, int infoClass, out FILE_ATTRIBUTE_TAG_INFO info, uint size);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool DeleteFileW(string lpFileName);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool RemoveDirectoryW(string lpPathName);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(IntPtr handle, int infoClass, ref uint info, uint size);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr CreateFileW(
@@ -336,6 +328,9 @@ class AgySandboxRunner
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateDirectoryW(string path, IntPtr securityAttributes);
 
     static JavaScriptSerializer MakeJson()
     {
@@ -444,86 +439,113 @@ class AgySandboxRunner
     {
         string c = NormalizeFinalPath(candidate);
         string r = NormalizeFinalPath(root);
-        if (string.Equals(c, r, StringComparison.OrdinalIgnoreCase)) return true;
-        return c.StartsWith(r + "\\", StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(c, r, StringComparison.Ordinal)) return true;
+        return c.StartsWith(r + "\\", StringComparison.Ordinal);
     }
 
-    static bool IsReparsePoint(string path)
+    const uint FileReadAttributes = 0x80;
+    const uint FileDelete = 0x10000;
+    const uint OpenReparsePoint = 0x00200000;
+
+    static uint AttributesByHandle(IntPtr handle)
     {
-        uint attrs = GetFileAttributesW(path);
-        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        FILE_ATTRIBUTE_TAG_INFO info;
+        if (!GetFileInformationByHandleEx(handle, 9, out info, (uint)Marshal.SizeOf(typeof(FILE_ATTRIBUTE_TAG_INFO))))
+            throw new IOException("GetFileInformationByHandleEx failed err=" + Marshal.GetLastWin32Error());
+        return info.Attributes;
     }
 
-    static void EnsureNoReparseSegments(string rootDir, string targetDir)
+    static IntPtr OpenPathEntry(string path, uint access)
     {
-        string r = Path.GetFullPath(rootDir).TrimEnd('\\');
-        string t = Path.GetFullPath(targetDir).TrimEnd('\\');
-        if (IsReparsePoint(r))
-            throw new UnauthorizedAccessException("Root directory is a reparse point: " + r);
-        if (string.Equals(r, t, StringComparison.OrdinalIgnoreCase)) return;
-        if (!t.StartsWith(r + "\\", StringComparison.OrdinalIgnoreCase))
-            throw new UnauthorizedAccessException("Target directory escapes root boundary: " + t);
+        // Deny write and delete sharing so the checked entry cannot be renamed
+        // or converted to a reparse point while descendants are being accessed.
+        IntPtr handle = CreateFileW(path, access, FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | OpenReparsePoint, IntPtr.Zero);
+        if (handle != INVALID_HANDLE_VALUE && handle != IntPtr.Zero) return handle;
+        int error = Marshal.GetLastWin32Error();
+        if (error == 2 || error == 3)
+            throw new FileNotFoundException("Path entry is missing: " + path);
+        throw new IOException("Unable to open path entry '" + path + "' err=" + error);
+    }
 
-        string rel = t.Substring(r.Length + 1);
-        string cur = r;
-        foreach (string part in rel.Split('\\'))
+    sealed class DirectoryPins : IDisposable
+    {
+        readonly List<IntPtr> handles = new List<IntPtr>();
+
+        public string Open(string path)
         {
-            if (string.IsNullOrEmpty(part)) continue;
-            cur = Path.Combine(cur, part);
-            if (IsReparsePoint(cur))
-                throw new UnauthorizedAccessException("Reparse point blocked in path: " + cur);
-        }
-    }
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            if (root.Length != 3 || root[1] != ':')
+                throw new ArgumentException("Expected a local drive path: " + full);
 
-    static IntPtr OpenDirectoryPinned(string dirPath)
-    {
-        IntPtr h = CreateFileW(
-            dirPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
-        if (h == INVALID_HANDLE_VALUE || h == IntPtr.Zero)
-            throw new DirectoryNotFoundException("Unable to open directory '" + dirPath + "' err=" + Marshal.GetLastWin32Error());
-        return h;
+            string current = root;
+            IntPtr handle = OpenDirectory(current);
+            foreach (string part in full.Substring(root.Length).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, part);
+                handle = OpenDirectory(current);
+            }
+            return GetCanonicalPathForHandle(handle);
+        }
+
+        IntPtr OpenDirectory(string path)
+        {
+            IntPtr handle = OpenPathEntry(path, GENERIC_READ);
+            handles.Add(handle);
+            uint attributes = AttributesByHandle(handle);
+            if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attributes & (uint)FileAttributes.Directory) == 0)
+                throw new UnauthorizedAccessException("Expected a regular directory: " + path);
+            return handle;
+        }
+
+        public void Dispose()
+        {
+            for (int index = handles.Count - 1; index >= 0; index--)
+                CloseHandle(handles[index]);
+            handles.Clear();
+        }
     }
 
     static void SafeDeleteRecursive(string targetPath)
     {
-        uint attrs = GetFileAttributesW(targetPath);
-        if (attrs == INVALID_FILE_ATTRIBUTES) return;
-
-        bool isDir = (attrs & (uint)FileAttributes.Directory) != 0;
-        bool isReparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-
-        if (isReparse)
+        string full = Path.GetFullPath(targetPath).TrimEnd('\\');
+        if (full.Length <= 2)
+            throw new ArgumentException("Refusing to delete a drive root: " + targetPath);
+        using (var pins = new DirectoryPins())
         {
-            // NEVER traverse into junctions or symlinks — delete only the link itself.
-            if (isDir) RemoveDirectoryW(targetPath);
-            else DeleteFileW(targetPath);
-            return;
+            string parent;
+            try { parent = pins.Open(Path.GetDirectoryName(full)); }
+            catch (FileNotFoundException) { return; }
+            DeletePinnedEntry(Path.Combine(parent, Path.GetFileName(full)));
         }
+    }
 
-        if (!isDir)
+    static void DeletePinnedEntry(string path)
+    {
+        IntPtr handle;
+        try { handle = OpenPathEntry(path, FileReadAttributes | FileDelete); }
+        catch (FileNotFoundException) { return; }
+        try
         {
-            if ((attrs & ((uint)FileAttributes.ReadOnly | (uint)FileAttributes.Hidden | (uint)FileAttributes.System)) != 0)
-                SetFileAttributesW(targetPath, (uint)FileAttributes.Normal);
-            DeleteFileW(targetPath);
-            return;
-        }
+            uint attributes = AttributesByHandle(handle);
+            if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && (attributes & (uint)FileAttributes.Directory) != 0)
+            {
+                foreach (string entry in Directory.GetFileSystemEntries(path))
+                    DeletePinnedEntry(entry);
+            }
 
-        foreach (string entry in Directory.GetFileSystemEntries(targetPath))
-        {
-            SafeDeleteRecursive(entry);
+            // Deletion applies to this open entry, including a link itself.
+            // Ignore read-only without changing metadata shared with other hard links.
+            uint disposition = 0x11; // FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+            if (!SetFileInformationByHandle(handle, 21, ref disposition, sizeof(uint)))
+                throw new IOException("Unable to delete path entry '" + path + "' err=" + Marshal.GetLastWin32Error());
         }
-
-        if ((attrs & ((uint)FileAttributes.ReadOnly | (uint)FileAttributes.Hidden | (uint)FileAttributes.System)) != 0)
-            SetFileAttributesW(targetPath, (uint)FileAttributes.Directory);
-        RemoveDirectoryW(targetPath);
+        finally { CloseHandle(handle); }
     }
 
     static void ApplyStrictSandboxAcl(string sandboxDir, SecurityIdentifier acSid)
     {
-        if (IsReparsePoint(sandboxDir))
-            throw new UnauthorizedAccessException("Refusing to set ACL on reparse point: " + sandboxDir);
-
         var ds = new DirectorySecurity();
         // Disable inheritance and purge ALL inherited ACEs (no Users, no ALL APPLICATION PACKAGES).
         ds.SetAccessRuleProtection(true, false);
@@ -873,20 +895,24 @@ class AgySandboxRunner
             string sidStr = SidToString(pSid);
             var acSid = new SecurityIdentifier(sidStr);
 
-            if (Directory.Exists(sandboxDir))
-                SafeDeleteRecursive(sandboxDir);
+            using (var pins = new DirectoryPins())
+            {
+                string parent = pins.Open(Path.GetDirectoryName(sandboxDir));
+                sandboxDir = Path.Combine(parent, Path.GetFileName(sandboxDir));
+                // Provisioning owns a fresh generation. Refuse to reset an existing entry.
+                if (!CreateDirectoryW(sandboxDir, IntPtr.Zero))
+                    throw new IOException("Unable to create sandbox directory err=" + Marshal.GetLastWin32Error());
+                pins.Open(sandboxDir);
+                ApplyStrictSandboxAcl(sandboxDir, acSid);
 
-            Directory.CreateDirectory(sandboxDir);
-            ApplyStrictSandboxAcl(sandboxDir, acSid);
+                // Create standard subdirectories after sealing the parent DACL.
+                Directory.CreateDirectory(Path.Combine(sandboxDir, "workspace"));
+                Directory.CreateDirectory(Path.Combine(sandboxDir, "tmp"));
+                Directory.CreateDirectory(Path.Combine(sandboxDir, "profile", "AppData", "Local"));
+                Directory.CreateDirectory(Path.Combine(sandboxDir, "profile", "AppData", "Roaming"));
+            }
 
-            // Create standard subdirectories AFTER applying protected DACL so they inherit exact ACL.
             string workspaceDir = Path.Combine(sandboxDir, "workspace");
-            string tmpDir = Path.Combine(sandboxDir, "tmp");
-            string profileDir = Path.Combine(sandboxDir, "profile");
-            Directory.CreateDirectory(workspaceDir);
-            Directory.CreateDirectory(tmpDir);
-            Directory.CreateDirectory(Path.Combine(profileDir, "AppData", "Local"));
-            Directory.CreateDirectory(Path.Combine(profileDir, "AppData", "Roaming"));
 
             if (allowLoopback)
             {
@@ -950,13 +976,13 @@ class AgySandboxRunner
         IntPtr envBlock = IntPtr.Zero;
         IntPtr hJob = IntPtr.Zero;
         IntPtr hIocp = IntPtr.Zero;
-        IntPtr hWorkDirPin = IntPtr.Zero;
-        IntPtr hWorkspacePin = IntPtr.Zero;
+        var directoryPins = new DirectoryPins();
         IntPtr hStdinRead = IntPtr.Zero, hStdinWrite = IntPtr.Zero;
         IntPtr hStdoutRead = IntPtr.Zero, hStdoutWrite = IntPtr.Zero;
         IntPtr hStderrRead = IntPtr.Zero, hStderrWrite = IntPtr.Zero;
         IntPtr scPtr = IntPtr.Zero;
         IntPtr handleListPtr = IntPtr.Zero;
+        IntPtr jobListPtr = IntPtr.Zero;
         IntPtr attrList = IntPtr.Zero;
         Thread iocpThread = null;
         bool stdoutOwnedByDrain = false;
@@ -973,12 +999,8 @@ class AgySandboxRunner
                 ? workspaceDir
                 : (Path.IsPathRooted(workingDirReq) ? Path.GetFullPath(workingDirReq) : Path.GetFullPath(Path.Combine(workspaceDir, workingDirReq)));
 
-            EnsureNoReparseSegments(sandboxDir, workspaceDir);
-            EnsureNoReparseSegments(workspaceDir, targetWorkDir);
-            hWorkspacePin = OpenDirectoryPinned(workspaceDir);
-            hWorkDirPin = OpenDirectoryPinned(targetWorkDir);
-            string canonWorkspace = GetCanonicalPathForHandle(hWorkspacePin);
-            string canonWorkDir = GetCanonicalPathForHandle(hWorkDirPin);
+            string canonWorkspace = directoryPins.Open(workspaceDir);
+            string canonWorkDir = directoryPins.Open(targetWorkDir);
             if (!IsPathEqualOrChild(canonWorkDir, canonWorkspace))
                 throw new UnauthorizedAccessException("workingDir resolves outside sandbox workspace: " + canonWorkDir);
 
@@ -1115,9 +1137,9 @@ class AgySandboxRunner
                 Marshal.WriteIntPtr(handleListPtr, i * IntPtr.Size, childHandles[i]);
 
             IntPtr listSize = IntPtr.Zero;
-            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref listSize);
+            InitializeProcThreadAttributeList(IntPtr.Zero, 3, 0, ref listSize);
             attrList = Marshal.AllocHGlobal(listSize);
-            if (!InitializeProcThreadAttributeList(attrList, 2, 0, ref listSize))
+            if (!InitializeProcThreadAttributeList(attrList, 3, 0, ref listSize))
                 throw new Exception("InitializeProcThreadAttributeList failed err=" + Marshal.GetLastWin32Error());
             if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                 scPtr, (IntPtr)Marshal.SizeOf(typeof(SECURITY_CAPABILITIES)), IntPtr.Zero, IntPtr.Zero))
@@ -1125,6 +1147,12 @@ class AgySandboxRunner
             if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 handleListPtr, (IntPtr)handleListBytes, IntPtr.Zero, IntPtr.Zero))
                 throw new Exception("UpdateProcThreadAttribute(HANDLE_LIST) failed err=" + Marshal.GetLastWin32Error());
+
+            jobListPtr = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(jobListPtr, hJob);
+            if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobListPtr, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+                throw new Exception("UpdateProcThreadAttribute(JOB_LIST) failed err=" + Marshal.GetLastWin32Error());
 
             envBlock = BuildSanitizedEnvironmentBlock(sandboxDir, extraEnv);
 
@@ -1154,7 +1182,7 @@ class AgySandboxRunner
 
             PROCESS_INFORMATION pi;
             uint createFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-            if (!CreateProcessW(appName, cmdLine, IntPtr.Zero, IntPtr.Zero, true, createFlags, envBlock, targetWorkDir, ref si, out pi))
+            if (!CreateProcessW(appName, cmdLine, IntPtr.Zero, IntPtr.Zero, true, createFlags, envBlock, canonWorkDir, ref si, out pi))
             {
                 int err = Marshal.GetLastWin32Error();
                 throw new Exception("CreateProcessW(AppContainer) failed err=" + err);
@@ -1167,8 +1195,7 @@ class AgySandboxRunner
             CloseHandle(hStderrWrite); hStderrWrite = IntPtr.Zero;
 
             // Release directory pins now that CreateProcessW has captured CWD.
-            CloseHandle(hWorkDirPin); hWorkDirPin = IntPtr.Zero;
-            CloseHandle(hWorkspacePin); hWorkspacePin = IntPtr.Zero;
+            directoryPins.Dispose();
 
             bool resumed = false;
             var outDrain = new BoundedDrainResult();
@@ -1180,12 +1207,6 @@ class AgySandboxRunner
                 // Fail-closed security verification BEFORE ResumeThread!
                 VerifyChildTokenIsAppContainer(pi.hProcess, pSid);
 
-                if (!AssignProcessToJobObject(hJob, pi.hProcess))
-                {
-                    int err = Marshal.GetLastWin32Error();
-                    throw new Exception("AssignProcessToJobObject failed err=" + err);
-                }
-
                 tOut = StartPipeDrain(hStdoutRead, maxOutputBytes, outDrain);
                 stdoutOwnedByDrain = true;
                 tErr = StartPipeDrain(hStderrRead, maxOutputBytes, errDrain);
@@ -1196,28 +1217,37 @@ class AgySandboxRunner
                 resumed = true;
 
                 uint waitRes = WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
+                if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT)
+                    throw new IOException("WaitForSingleObject failed err=" + Marshal.GetLastWin32Error());
                 bool timedOut = (waitRes == WAIT_TIMEOUT);
 
                 uint rawExitCode = 0;
                 if (!timedOut)
                 {
-                    GetExitCodeProcess(pi.hProcess, out rawExitCode);
+                    if (!GetExitCodeProcess(pi.hProcess, out rawExitCode))
+                        throw new IOException("GetExitCodeProcess failed err=" + Marshal.GetLastWin32Error());
                 }
 
                 // Always terminate the entire job after main process exits or times out (guarantees 0 detached children).
-                TerminateJobObject(hJob, timedOut ? 1u : rawExitCode);
+                if (!TerminateJobObject(hJob, timedOut ? 1u : rawExitCode))
+                    throw new IOException("TerminateJobObject failed err=" + Marshal.GetLastWin32Error());
                 activeZeroEvent.Wait(2000);
 
                 // Verify accounting shows 0 active processes (short bounded spin if kernel teardown still finishing).
                 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
                 uint acctRet;
-                QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, out acct, (uint)Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), out acctRet);
+                if (!QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, out acct, (uint)Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), out acctRet))
+                    throw new IOException("Unable to query job accounting err=" + Marshal.GetLastWin32Error());
                 var swZero = Stopwatch.StartNew();
                 while (acct.ActiveProcesses > 0 && swZero.ElapsedMilliseconds < 1500)
                 {
                     Thread.Sleep(25);
-                    QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, out acct, (uint)Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), out acctRet);
+                    if (!QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, out acct, (uint)Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), out acctRet))
+                        throw new IOException("Unable to query job accounting err=" + Marshal.GetLastWin32Error());
                 }
+
+                if (acct.ActiveProcesses != 0)
+                    throw new IOException("Sandbox job still has active processes after termination.");
 
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION extOut;
                 uint extRet;
@@ -1292,8 +1322,7 @@ class AgySandboxRunner
             }
             if (hJob != IntPtr.Zero) CloseHandle(hJob);
             if (hIocp != IntPtr.Zero) CloseHandle(hIocp);
-            if (hWorkDirPin != IntPtr.Zero) CloseHandle(hWorkDirPin);
-            if (hWorkspacePin != IntPtr.Zero) CloseHandle(hWorkspacePin);
+            directoryPins.Dispose();
             if (hStdinRead != IntPtr.Zero) CloseHandle(hStdinRead);
             if (hStdinWrite != IntPtr.Zero) CloseHandle(hStdinWrite);
             if (hStdoutWrite != IntPtr.Zero) CloseHandle(hStdoutWrite);
@@ -1302,6 +1331,7 @@ class AgySandboxRunner
             if (!stderrOwnedByDrain && hStderrRead != IntPtr.Zero) CloseHandle(hStderrRead);
             if (attrList != IntPtr.Zero) { DeleteProcThreadAttributeList(attrList); Marshal.FreeHGlobal(attrList); }
             if (handleListPtr != IntPtr.Zero) Marshal.FreeHGlobal(handleListPtr);
+            if (jobListPtr != IntPtr.Zero) Marshal.FreeHGlobal(jobListPtr);
             if (scPtr != IntPtr.Zero) Marshal.FreeHGlobal(scPtr);
             if (envBlock != IntPtr.Zero) Marshal.FreeHGlobal(envBlock);
             if (capArr != IntPtr.Zero) Marshal.FreeHGlobal(capArr);
@@ -1348,16 +1378,11 @@ class AgySandboxRunner
                 throw new ArgumentException("Refusing to delete drive root: " + fullDir);
             for (int attempt = 0; attempt < 5; attempt++)
             {
-                if (!Directory.Exists(fullDir) && !File.Exists(fullDir))
-                {
-                    dirRemoved = true;
-                    break;
-                }
                 try
                 {
                     SafeDeleteRecursive(fullDir);
-                    dirRemoved = !Directory.Exists(fullDir);
-                    if (dirRemoved) break;
+                    dirRemoved = true;
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -1470,10 +1495,14 @@ class AgySandboxRunner
                         failed.Add("profile:" + pName + ":0x" + hr.ToString("X8"));
                     }
                 }
-                if (!string.IsNullOrEmpty(sDir) && Directory.Exists(sDir))
+                if (!string.IsNullOrEmpty(sDir))
                 {
                     try
                     {
+                        sDir = Path.GetFullPath(sDir).TrimEnd('\\');
+                        string root = Path.GetFullPath(sandboxRoot).TrimEnd('\\');
+                        if (!string.Equals(Path.GetDirectoryName(sDir), root, StringComparison.Ordinal))
+                            throw new UnauthorizedAccessException("Metadata directory is outside sandbox root.");
                         SafeDeleteRecursive(sDir);
                         removedDirs.Add(sDir);
                     }

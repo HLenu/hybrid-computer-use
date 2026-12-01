@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -139,16 +141,13 @@ class AgyChildSessionHost
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSIsChildSessionsEnabled(out bool enabled);
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSEnableChildSessions(bool enable);
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSLogoffSession(IntPtr hServer, uint SessionId, bool bWait);
-    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSEnumerateSessions(IntPtr hServer, int Reserved, int Version, out IntPtr ppSessionInfo, out int pCount);
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSGetChildSessionId(out uint sessionId);
     [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr pMemory);
     [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WTSQuerySessionInformation(IntPtr hServer, uint SessionId, int InfoClass, out IntPtr ppBuffer, out uint pBytesReturned);
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
     [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, uint dwFlags);
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct WTS_SESSION_INFO { public uint SessionID; public IntPtr pWinStationName; public int State; }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     delegate int PutBstrFn(IntPtr pThis, [MarshalAs(UnmanagedType.BStr)] string val);
@@ -234,30 +233,35 @@ class AgyChildSessionHost
         finally { if (pIf != IntPtr.Zero) Marshal.Release(pIf); if (pUnk != IntPtr.Zero) Marshal.Release(pUnk); }
     }
 
-    static uint FindSessionIdForUser(string userName, bool activeOnly)
+    static string QuerySessionString(uint sessionId, int infoClass)
     {
-        IntPtr pInfo; int count;
-        if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out pInfo, out count)) return 0xFFFFFFFF;
-        int stride = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
-        try
-        {
-            for (int i = 0; i < count; i++)
-            {
-                var info = (WTS_SESSION_INFO)Marshal.PtrToStructure(IntPtr.Add(pInfo, i * stride), typeof(WTS_SESSION_INFO));
-                if (info.SessionID <= 1) continue;
-                if (activeOnly && info.State != 0 /* WTSActive */) continue;
-                IntPtr buf; uint len;
-                if (WTSQuerySessionInformation(IntPtr.Zero, info.SessionID, 5, out buf, out len))
-                {
-                    string u = Marshal.PtrToStringUni(buf);
-                    WTSFreeMemory(buf);
-                    if (string.Equals(u, userName, StringComparison.OrdinalIgnoreCase))
-                        return info.SessionID;
-                }
-            }
-        }
-        finally { WTSFreeMemory(pInfo); }
-        return 0xFFFFFFFF;
+        IntPtr buffer;
+        uint length;
+        if (!WTSQuerySessionInformation(IntPtr.Zero, sessionId, infoClass, out buffer, out length))
+            return "";
+        try { return Marshal.PtrToStringUni(buffer) ?? ""; }
+        finally { WTSFreeMemory(buffer); }
+    }
+
+    static uint FindChildSessionForUser(string user)
+    {
+        uint sessionId;
+        if (!WTSGetChildSessionId(out sessionId) || sessionId == 0 || sessionId == uint.MaxValue)
+            return uint.MaxValue;
+        using (var process = Process.GetCurrentProcess())
+            if (sessionId == (uint)process.SessionId) return uint.MaxValue;
+
+        if (string.Equals(QuerySessionString(sessionId, 5), user, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(QuerySessionString(sessionId, 7), Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            return sessionId;
+        return uint.MaxValue;
+    }
+
+    static string ControlProof(string token, int port, string nonce)
+    {
+        string message = "agy-control-v1|" + port.ToString(CultureInfo.InvariantCulture) + "|" + nonce;
+        using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(token)))
+            return BitConverter.ToString(hmac.ComputeHash(Encoding.ASCII.GetBytes(message))).Replace("-", "").ToLowerInvariant();
     }
 
     static void RunHidden(string exe, string args)
@@ -495,7 +499,9 @@ class AgyChildSessionHost
         string agentToken = Convert.ToString(cfg["token"]);
         string controlToken = cfg.ContainsKey("controlToken") && cfg["controlToken"] != null && !string.IsNullOrEmpty(Convert.ToString(cfg["controlToken"]))
             ? Convert.ToString(cfg["controlToken"])
-            : agentToken;
+            : "";
+        if (string.IsNullOrEmpty(agentToken) || string.IsNullOrEmpty(controlToken) || FixedTimeEquals(agentToken, controlToken))
+            throw new ArgumentException("Distinct agent and host control tokens are required.");
         string stateFile = Convert.ToString(cfg["stateFile"]);
         string binDir = Convert.ToString(cfg["binDir"]);
         string launchMode = cfg.ContainsKey("launchMode") ? Convert.ToString(cfg["launchMode"]) : "auto";
@@ -533,7 +539,7 @@ class AgyChildSessionHost
         controlPort = ((IPEndPoint)ctrlListener.LocalEndpoint).Port;
 
         // Check whether a warm disconnected session already exists for this user
-        bool hadExistingSession = FindSessionIdForUser(user, false) != 0xFFFFFFFF;
+        bool hadExistingSession = FindChildSessionForUser(user) != 0xFFFFFFFF;
 
         var form = new AgyPreviewForm
         {
@@ -915,6 +921,7 @@ class AgyChildSessionHost
                     {
                         var json = GetJson();
                         bool authenticated = false;
+                        bool challenged = false;
                         string line;
                         while (!shared.StopRequested && (line = ReadBoundedLine(c, r, MAX_RPC_LINE_CHARS, authenticated ? IDLE_KEEPALIVE_MS : AUTH_FIRST_FRAME_MS, MAX_FRAME_DEADLINE_MS)) != null)
                         {
@@ -931,20 +938,38 @@ class AgyChildSessionHost
                                     ? (Dictionary<string, object>)req["params"]
                                     : new Dictionary<string, object>();
 
-                                if (m == "agentReady")
+                                if (m == "authenticate" && !challenged)
+                                {
+                                    string nonce = p.ContainsKey("nonce") ? p["nonce"] as string : null;
+                                    if (nonce == null || nonce.Length != 64 ||
+                                        Array.Exists(nonce.ToCharArray(), c0 => !((c0 >= '0' && c0 <= '9') || (c0 >= 'a' && c0 <= 'f'))))
+                                        throw new UnauthorizedAccessException("Invalid control challenge.");
+                                    challenged = true;
+                                    resp["ok"] = true;
+                                    resp["result"] = new Dictionary<string, object>
+                                    {
+                                        { "proof", ControlProof(shared.ControlToken, controlPort, nonce) }
+                                    };
+                                }
+                                else if (m == "agentReady")
                                 {
                                     // Least-privilege registration endpoint: accepts ONLY agentToken + exact pending nonce,
                                     // and atomically pins the first accepted port (allowing only identical retries).
-                                    if (!FixedTimeEquals(reqTok, shared.AgentToken))
-                                        throw new UnauthorizedAccessException("bad agent token");
+                                    closeAfterReply = true;
                                     string nonce = p.ContainsKey("nonce") ? Convert.ToString(p["nonce"]) : "";
                                     int reportedPort = p.ContainsKey("agentPort") ? Convert.ToInt32(p["agentPort"]) : 0;
                                     if (reportedPort <= 0 || reportedPort > 65535)
                                         throw new ArgumentOutOfRangeException("agentPort");
                                     if (string.IsNullOrEmpty(nonce))
                                         throw new UnauthorizedAccessException("stale or invalid boot nonce");
+                                    int reportedSession = p.ContainsKey("sessionId") ? Convert.ToInt32(p["sessionId"]) : -1;
+                                    uint expectedSession = FindChildSessionForUser(user);
+                                    if (reportedSession <= 0 || (uint)reportedSession != expectedSession)
+                                        throw new UnauthorizedAccessException("unexpected Child Session");
                                     lock (shared.BootLock)
                                     {
+                                        if (!FixedTimeEquals(reqTok, shared.AgentToken))
+                                            throw new UnauthorizedAccessException("bad agent token");
                                         if (!string.IsNullOrEmpty(shared.PendingBootNonce) && FixedTimeEquals(nonce, shared.PendingBootNonce))
                                         {
                                             shared.AcceptedBootNonce = nonce;
@@ -975,7 +1000,7 @@ class AgyChildSessionHost
                                 else
                                 {
                                     // All host control commands require the host-only ControlToken!
-                                    if (!FixedTimeEquals(reqTok, shared.ControlToken))
+                                    if (!challenged || !FixedTimeEquals(reqTok, shared.ControlToken))
                                     {
                                         closeAfterReply = !authenticated;
                                         throw new UnauthorizedAccessException("bad control token");
@@ -1025,6 +1050,8 @@ class AgyChildSessionHost
                                     {
                                         int newPort = p.ContainsKey("agentPort") ? Convert.ToInt32(p["agentPort"]) : 0;
                                         string newTok = p.ContainsKey("token") ? Convert.ToString(p["token"]) : shared.AgentToken;
+                                        if (string.IsNullOrEmpty(newTok) || FixedTimeEquals(newTok, shared.ControlToken))
+                                            throw new ArgumentException("Agent token must differ from the host control token.");
                                         string newWs = p.ContainsKey("workspaceDir") ? Convert.ToString(p["workspaceDir"]) : workspaceDir;
                                         lock (shared.BootLock)
                                         {
@@ -1146,12 +1173,12 @@ class AgyChildSessionHost
             Thread.Sleep(50);
             if (sink.LoginComplete)
             {
-                childSid = FindSessionIdForUser(user, false);
+                childSid = FindChildSessionForUser(user);
                 if (childSid != 0xFFFFFFFF) break;
             }
             else if (sink.Connected && hadExistingSession)
             {
-                childSid = FindSessionIdForUser(user, true);
+                childSid = FindChildSessionForUser(user);
                 if (childSid != 0xFFFFFFFF) { reconnected = true; break; }
             }
         }
