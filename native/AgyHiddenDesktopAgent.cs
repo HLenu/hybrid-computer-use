@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
@@ -12,8 +14,14 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 
-// Ultra-lightweight (<50ms startup, 0MB overhead, no admin needed) Hidden Desktop backend.
-// Runs on a dedicated CreateDesktopW desktop and speaks the EXACT SAME JSON-RPC protocol as AgySessionAgent!
+// Ultra-lightweight (<50ms startup, 0MB overhead, no admin needed) Hidden Desktop backend (v0.4.0).
+// Upgrades:
+//   - Zero-TOCTOU :0 port bind publishing {"ready":true,"port":N} on stdout
+//   - Concurrent ThreadPool TCP I/O marshaled onto a dedicated _hDesk-bound worker thread (persistent connections never block!)
+//   - UIA CacheRequest batch prefetch + generation-tagged refs (e1@<gen>)
+//   - JPEG + quality + scale screenshots
+//   - CreateProcessW(CREATE_SUSPENDED) + explicit lpDesktop + PROC_THREAD_ATTRIBUTE_HANDLE_LIST + JobObject + bounded DoExec
+//   - Constant-time token comparison + bounded RPC line reader
 class AgyHiddenDesktopAgent
 {
     const uint DESKTOP_ALL = 0x01FF;
@@ -31,6 +39,28 @@ class AgyHiddenDesktopAgent
     const uint WM_MOUSEWHEEL = 0x020A;
     const uint MK_LBUTTON = 0x0001;
 
+    const uint CREATE_SUSPENDED = 0x00000004;
+    const uint CREATE_NO_WINDOW = 0x08000000;
+    const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    const int STARTF_USESTDHANDLES = 0x00000100;
+    const int STARTF_USESHOWWINDOW = 0x00000001;
+    const short SW_HIDE = 0;
+    const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+    const int JobObjectExtendedLimitInformation = 9;
+    const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    const uint WAIT_TIMEOUT = 0x00000102;
+    const uint WAIT_FAILED = 0xFFFFFFFF;
+    const int DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+    const int MAX_RPC_LINE_CHARS = 4 * 1024 * 1024;
+    const int MAX_CONCURRENT_CONNS = 32;
+    const int AUTH_FIRST_FRAME_MS = 5000;
+    const int IDLE_KEEPALIVE_MS = 30000;
+    const int MAX_FRAME_DEADLINE_MS = 15000;
+    static int _activeConns = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct STARTUPINFO
     {
@@ -40,12 +70,62 @@ class AgyHiddenDesktopAgent
         public short wShowWindow, cbReserved2;
         public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
     }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFOEX
+    {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
     [StructLayout(LayoutKind.Sequential)]
     struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public uint dwProcessId, dwThreadId; }
     [StructLayout(LayoutKind.Sequential)]
     struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
     struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    class BoundedDrainResult
+    {
+        public readonly MemoryStream Buffer = new MemoryStream();
+        public volatile bool Truncated = false;
+        public volatile string Error = null;
+    }
+
+    class DesktopWorkItem
+    {
+        public Func<Dictionary<string, object>> Action;
+        public Dictionary<string, object> Result;
+        public Exception Error;
+        public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+    }
 
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -56,6 +136,8 @@ class AgyHiddenDesktopAgent
     [DllImport("user32.dll")] static extern bool SetThreadDesktop(IntPtr hDesktop);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inh, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(string lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
     [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc lpfn, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
@@ -73,31 +155,140 @@ class AgyHiddenDesktopAgent
     [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr hMenu);
     [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr hMenu, int nPos);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuString(IntPtr hMenu, uint uIDItem, StringBuilder lpString, int nMaxCount, uint uFlag);
-    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll")] static extern uint GetOEMCP();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+    static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint len);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+    [DllImport("kernel32.dll")]
+    static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(IntPtr hThread);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
 
-    static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+    [ThreadStatic]
+    static JavaScriptSerializer _tlsJson;
+    static JavaScriptSerializer GetJson()
+    {
+        if (_tlsJson == null) _tlsJson = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+        return _tlsJson;
+    }
+
+    static readonly ImageCodecInfo JpegCodec = FindJpegCodec();
+    static readonly CacheRequest UiaWalkCache = BuildUiaWalkCache();
     static readonly Dictionary<string, AutomationElement> RefMap = new Dictionary<string, AutomationElement>();
     static readonly List<uint> LaunchedPids = new List<uint>();
+    static readonly BlockingCollection<DesktopWorkItem> DesktopQueue = new BlockingCollection<DesktopWorkItem>();
 
     static IntPtr _hDesk;
     static string _deskName;
     static int _width = 1280, _height = 800;
     static string _token = "";
+    static long _uiGeneration = (Environment.TickCount & 0x3FF) + 1;
     static volatile bool _paused = false;
     static volatile bool _running = true;
     static TcpListener _listener = null;
     static IntPtr _activeHwnd = IntPtr.Zero;
 
+    static ImageCodecInfo FindJpegCodec()
+    {
+        try
+        {
+            foreach (var c in ImageCodecInfo.GetImageEncoders())
+                if (c.FormatID == ImageFormat.Jpeg.Guid) return c;
+        }
+        catch { }
+        return null;
+    }
+
+    static CacheRequest BuildUiaWalkCache()
+    {
+        var cr = new CacheRequest();
+        cr.AutomationElementMode = AutomationElementMode.Full;
+        cr.TreeScope = TreeScope.Element;
+        cr.Add(AutomationElement.ControlTypeProperty);
+        cr.Add(AutomationElement.NameProperty);
+        cr.Add(AutomationElement.AutomationIdProperty);
+        cr.Add(AutomationElement.ClassNameProperty);
+        cr.Add(AutomationElement.IsEnabledProperty);
+        cr.Add(AutomationElement.BoundingRectangleProperty);
+        cr.Add(AutomationElement.IsInvokePatternAvailableProperty);
+        cr.Add(AutomationElement.IsValuePatternAvailableProperty);
+        cr.Add(AutomationElement.IsExpandCollapsePatternAvailableProperty);
+        cr.Add(AutomationElement.IsTogglePatternAvailableProperty);
+        cr.Add(AutomationElement.IsSelectionItemPatternAvailableProperty);
+        cr.Add(AutomationElement.IsTextPatternAvailableProperty);
+        cr.Add(ValuePattern.Pattern);
+        cr.Add(ValuePattern.ValueProperty);
+        return cr;
+    }
+
+    static bool FixedTimeEquals(string a, string b)
+    {
+        if (a == null || b == null) return false;
+        int diff = a.Length ^ b.Length;
+        int len = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < len; i++) diff |= a[i] ^ b[i];
+        return diff == 0;
+    }
+
+    static string ReadBoundedLine(TcpClient client, StreamReader reader, int maxChars, int idleTimeoutMs, int frameDeadlineMs)
+    {
+        client.ReceiveTimeout = idleTimeoutMs;
+        int ch = reader.Read();
+        if (ch == -1) return null;
+        if (ch == '\n') return "";
+
+        var sw = Stopwatch.StartNew();
+        var sb = new StringBuilder(256);
+        int wireChars = 1;
+        if (wireChars > maxChars) throw new InvalidOperationException("RPC request line exceeded max length.");
+        if (ch != '\r') sb.Append((char)ch);
+
+        try
+        {
+            while (true)
+            {
+                int remMs = frameDeadlineMs - (int)sw.ElapsedMilliseconds;
+                if (remMs <= 0) throw new TimeoutException("RPC request frame exceeded deadline.");
+                client.ReceiveTimeout = remMs;
+                ch = reader.Read();
+                if (ch == -1) break;
+                if (ch == '\n') break;
+                wireChars++;
+                if (wireChars > maxChars) throw new InvalidOperationException("RPC request line exceeded max length.");
+                if (ch != '\r') sb.Append((char)ch);
+            }
+        }
+        finally
+        {
+            try { client.ReceiveTimeout = idleTimeoutMs; } catch { }
+        }
+        return sb.ToString();
+    }
+
     static IntPtr MakeLParam(int x, int y) { return (IntPtr)((y << 16) | (x & 0xFFFF)); }
     static int GetInt(Dictionary<string, object> p, string k, int def) { return p != null && p.ContainsKey(k) && p[k] != null ? Convert.ToInt32(p[k]) : def; }
+    static double GetDouble(Dictionary<string, object> p, string k, double def) { return p != null && p.ContainsKey(k) && p[k] != null ? Convert.ToDouble(p[k]) : def; }
     static bool GetBool(Dictionary<string, object> p, string k, bool def) { return p != null && p.ContainsKey(k) && p[k] != null ? Convert.ToBoolean(p[k]) : def; }
     static string GetStr(Dictionary<string, object> p, string k, string def) { return p != null && p.ContainsKey(k) && p[k] != null ? Convert.ToString(p[k]) : def; }
 
@@ -170,12 +361,38 @@ class AgyHiddenDesktopAgent
         return outList;
     }
 
+    static byte[] EncodeBitmap(Bitmap bmp, string format, int quality)
+    {
+        using (var ms = new MemoryStream())
+        {
+            if (format == "jpeg" && JpegCodec != null)
+            {
+                using (var eps = new EncoderParameters(1))
+                using (var ep = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality))
+                {
+                    eps.Param[0] = ep;
+                    bmp.Save(ms, JpegCodec, eps);
+                }
+            }
+            else
+            {
+                bmp.Save(ms, ImageFormat.Png);
+            }
+            return ms.ToArray();
+        }
+    }
+
     static Dictionary<string, object> DoScreenshot(Dictionary<string, object> p)
     {
         string savePath = GetStr(p, "savePath", "");
         bool includeBase64 = GetBool(p, "includeBase64", true);
+        string reqFmt = GetStr(p, "imageFormat", "png").Trim().ToLowerInvariant();
+        string format = (reqFmt == "jpeg" || reqFmt == "jpg") ? "jpeg" : "png";
+        int quality = Math.Max(10, Math.Min(100, GetInt(p, "imageQuality", 75)));
+        double scale = Math.Max(0.25, Math.Min(1.0, GetDouble(p, "imageScale", 1.0)));
+
         var wins = GetVisibleTopWindows();
-        wins.Reverse(); // paint bottom-to-top Z-order
+        wins.Reverse();
 
         using (var canvas = new Bitmap(_width, _height, PixelFormat.Format32bppArgb))
         {
@@ -198,69 +415,108 @@ class AgyHiddenDesktopAgent
                     }
                 }
             }
-            bool needSave = !string.IsNullOrEmpty(savePath);
-            string b64 = null;
-            if (needSave || includeBase64)
+
+            Bitmap outBmp = canvas;
+            Bitmap scaledBmp = null;
+            int outW = _width, outH = _height;
+            if (scale < 0.999)
             {
-                byte[] pngBytes;
-                using (var ms = new MemoryStream())
+                outW = Math.Max(1, (int)Math.Round(_width * scale));
+                outH = Math.Max(1, (int)Math.Round(_height * scale));
+                scaledBmp = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
+                using (var sg = Graphics.FromImage(scaledBmp))
                 {
-                    canvas.Save(ms, ImageFormat.Png);
-                    pngBytes = ms.ToArray();
+                    sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    sg.DrawImage(canvas, 0, 0, outW, outH);
                 }
-                if (needSave)
-                {
-                    string dir = Path.GetDirectoryName(savePath);
-                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.WriteAllBytes(savePath, pngBytes);
-                }
-                if (includeBase64)
-                {
-                    b64 = Convert.ToBase64String(pngBytes);
-                }
+                outBmp = scaledBmp;
             }
-            return new Dictionary<string, object> { { "width", _width }, { "height", _height }, { "path", savePath }, { "base64", b64 } };
+
+            try
+            {
+                bool needSave = !string.IsNullOrEmpty(savePath);
+                string b64 = null;
+                if (needSave || includeBase64)
+                {
+                    string saveFmt = format;
+                    if (needSave)
+                    {
+                        string ext = Path.GetExtension(savePath).ToLowerInvariant();
+                        if (ext == ".png") saveFmt = "png";
+                        else if (ext == ".jpg" || ext == ".jpeg") saveFmt = "jpeg";
+                    }
+                    byte[] b64Bytes = includeBase64 ? EncodeBitmap(outBmp, format, quality) : null;
+                    if (needSave)
+                    {
+                        byte[] diskBytes = (b64Bytes != null && saveFmt == format) ? b64Bytes : EncodeBitmap(outBmp, saveFmt, quality);
+                        string dir = Path.GetDirectoryName(savePath);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        File.WriteAllBytes(savePath, diskBytes);
+                    }
+                    if (b64Bytes != null)
+                        b64 = Convert.ToBase64String(b64Bytes);
+                }
+                return new Dictionary<string, object>
+                {
+                    { "width", outW },
+                    { "height", outH },
+                    { "nativeWidth", _width },
+                    { "nativeHeight", _height },
+                    { "scale", Math.Round(scale, 3) },
+                    { "format", format },
+                    { "mimeType", format == "jpeg" ? "image/jpeg" : "image/png" },
+                    { "path", savePath },
+                    { "base64", b64 }
+                };
+            }
+            finally
+            {
+                if (scaledBmp != null) scaledBmp.Dispose();
+            }
         }
     }
 
-    static void WalkUia(AutomationElement el, int depth, int maxDepth, int maxElements, List<Dictionary<string, object>> items)
+    static void WalkUiaCached(
+        AutomationElement el,
+        int depth,
+        int maxDepth,
+        int maxElements,
+        long uiGen,
+        List<Dictionary<string, object>> items)
     {
         if (el == null || depth > maxDepth || items.Count >= maxElements) return;
         string role = "", name = "", autoId = "", cls = "", val = "";
         bool enabled = false;
         System.Windows.Rect rect = System.Windows.Rect.Empty;
+        var patterns = new List<string>(6);
         try
         {
-            var cur = el.Current;
-            role = cur.ControlType != null ? cur.ControlType.ProgrammaticName.Replace("ControlType.", "") : "";
-            name = cur.Name ?? ""; autoId = cur.AutomationId ?? ""; cls = cur.ClassName ?? "";
-            enabled = cur.IsEnabled; rect = cur.BoundingRectangle;
-        }
-        catch { return; }
+            var cached = el.Cached;
+            role = cached.ControlType != null ? cached.ControlType.ProgrammaticName.Replace("ControlType.", "") : "";
+            name = cached.Name ?? ""; autoId = cached.AutomationId ?? ""; cls = cached.ClassName ?? "";
+            enabled = cached.IsEnabled; rect = cached.BoundingRectangle;
 
-        var patterns = new List<string>();
-        try
-        {
-            foreach (var pat in el.GetSupportedPatterns())
-            {
-                if (pat.Id == InvokePattern.Pattern.Id) patterns.Add("invoke");
-                else if (pat.Id == ValuePattern.Pattern.Id) patterns.Add("setValue");
-                else if (pat.Id == ExpandCollapsePattern.Pattern.Id) patterns.Add("expand");
-                else if (pat.Id == TogglePattern.Pattern.Id) patterns.Add("toggle");
-                else if (pat.Id == SelectionItemPattern.Pattern.Id) patterns.Add("select");
-                else if (pat.Id == TextPattern.Pattern.Id) patterns.Add("text");
-            }
+            if (Convert.ToBoolean(el.GetCachedPropertyValue(AutomationElement.IsInvokePatternAvailableProperty))) patterns.Add("invoke");
+            if (Convert.ToBoolean(el.GetCachedPropertyValue(AutomationElement.IsValuePatternAvailableProperty))) patterns.Add("setValue");
+            if (Convert.ToBoolean(el.GetCachedPropertyValue(AutomationElement.IsExpandCollapsePatternAvailableProperty))) patterns.Add("expand");
+            if (Convert.ToBoolean(el.GetCachedPropertyValue(AutomationElement.IsTogglePatternAvailableProperty))) patterns.Add("toggle");
+            if (Convert.ToBoolean(el.GetCachedPropertyValue(AutomationElement.IsSelectionItemPatternAvailableProperty))) patterns.Add("select");
+            if (Convert.ToBoolean(el.GetCachedPropertyValue(AutomationElement.IsTextPatternAvailableProperty))) patterns.Add("text");
+
             object po;
-            if (patterns.Contains("setValue") && el.TryGetCurrentPattern(ValuePattern.Pattern, out po))
-                val = ((ValuePattern)po).Current.Value ?? "";
+            if (patterns.Contains("setValue") && el.TryGetCachedPattern(ValuePattern.Pattern, out po))
+            {
+                val = ((ValuePattern)po).Cached.Value ?? "";
+                if (val.Length > 200) val = val.Substring(0, 200) + "...";
+            }
             else if (patterns.Contains("text") && (role == "Document" || role == "Edit") && el.TryGetCurrentPattern(TextPattern.Pattern, out po))
                 val = ((TextPattern)po).DocumentRange.GetText(200) ?? "";
         }
-        catch { }
+        catch { return; }
 
         if (!rect.IsEmpty && rect.Width > 0 && rect.Height > 0 && (depth == 0 || !string.IsNullOrEmpty(name) || patterns.Count > 0 || role == "Edit" || role == "Document"))
         {
-            string refId = "e" + (items.Count + 1);
+            string refId = "e" + (items.Count + 1) + "@" + uiGen;
             RefMap[refId] = el;
             items.Add(new Dictionary<string, object>
             {
@@ -273,8 +529,12 @@ class AgyHiddenDesktopAgent
         if (depth >= maxDepth || items.Count >= maxElements) return;
         try
         {
-            var c = TreeWalker.ControlViewWalker.GetFirstChild(el);
-            while (c != null && items.Count < maxElements) { WalkUia(c, depth + 1, maxDepth, maxElements, items); c = TreeWalker.ControlViewWalker.GetNextSibling(c); }
+            var c = TreeWalker.ControlViewWalker.GetFirstChild(el, UiaWalkCache);
+            while (c != null && items.Count < maxElements)
+            {
+                WalkUiaCached(c, depth + 1, maxDepth, maxElements, uiGen, items);
+                c = TreeWalker.ControlViewWalker.GetNextSibling(c, UiaWalkCache);
+            }
         }
         catch { }
     }
@@ -301,6 +561,7 @@ class AgyHiddenDesktopAgent
                 if (!sbC.ToString().StartsWith("UAC")) { target = h; break; }
             }
         }
+        long uiGen = Interlocked.Increment(ref _uiGeneration);
         RefMap.Clear();
         var items = new List<Dictionary<string, object>>();
         string title = "";
@@ -308,12 +569,58 @@ class AgyHiddenDesktopAgent
         {
             var sb = new StringBuilder(256); GetWindowText(target, sb, 256); title = sb.ToString();
             AutomationElement root = null;
-            try { root = AutomationElement.FromHandle(target); }
+            try
+            {
+                var raw = AutomationElement.FromHandle(target);
+                if (raw != null) root = raw.GetUpdatedCache(UiaWalkCache);
+            }
             catch { root = null; }
             if (root != null)
-                WalkUia(root, 0, GetInt(p, "maxDepth", 5), GetInt(p, "maxElements", 120), items);
+                WalkUiaCached(root, 0, GetInt(p, "maxDepth", 5), GetInt(p, "maxElements", 120), uiGen, items);
         }
-        return new Dictionary<string, object> { { "hwnd", "0x" + target.ToString("X") }, { "title", title }, { "elements", items } };
+        return new Dictionary<string, object>
+        {
+            { "hwnd", "0x" + target.ToString("X") },
+            { "title", title },
+            { "uiGeneration", uiGen },
+            { "elements", items }
+        };
+    }
+
+    static AutomationElement ResolveRef(string refId, Dictionary<string, object> p)
+    {
+        if (string.IsNullOrWhiteSpace(refId))
+            throw new ArgumentException("UI ref must not be empty.");
+        long curGen = Interlocked.Read(ref _uiGeneration);
+        long? paramGen = (p != null && p.ContainsKey("uiGeneration") && p["uiGeneration"] != null)
+            ? (long?)Convert.ToInt64(p["uiGeneration"])
+            : null;
+        if (paramGen.HasValue && paramGen.Value != curGen)
+            throw new InvalidOperationException("Stale UI generation " + paramGen.Value + " (current is " + curGen + "). Re-run observe/inspectUI.");
+
+        int atIdx = refId.IndexOf('@');
+        string lookupKey = refId;
+        if (atIdx > 0)
+        {
+            long refGen;
+            if (!long.TryParse(refId.Substring(atIdx + 1), out refGen))
+                throw new ArgumentException("Malformed UI ref '" + refId + "'.");
+            if (refGen != curGen)
+                throw new InvalidOperationException("Stale UI ref '" + refId + "' (ref generation " + refGen + " != current " + curGen + "). Re-run observe/inspectUI.");
+        }
+        else if (paramGen.HasValue)
+        {
+            lookupKey = refId + "@" + paramGen.Value;
+        }
+        else
+        {
+            throw new InvalidOperationException("Untagged UI ref '" + refId + "' rejected (current generation is " + curGen + ").");
+        }
+
+        AutomationElement el;
+        if (!RefMap.TryGetValue(lookupKey, out el))
+            throw new KeyNotFoundException("Unknown ref '" + refId + "' for current generation " + curGen + ".");
+        return el;
     }
 
     static Dictionary<string, object> DoClick(Dictionary<string, object> p, bool dbl)
@@ -371,42 +678,47 @@ class AgyHiddenDesktopAgent
     {
         EnsureNotPaused();
         string refId = GetStr(p, "ref", "");
-        AutomationElement el;
-        if (!RefMap.TryGetValue(refId, out el)) throw new KeyNotFoundException("Unknown ref: " + refId);
+        var el = ResolveRef(refId, p);
         object po;
-        if (el.TryGetCurrentPattern(InvokePattern.Pattern, out po))
+        try
         {
-            ((InvokePattern)po).Invoke();
-            return new Dictionary<string, object> { { "ok", true }, { "method", "uia.invoke" } };
-        }
-        // Classic Win32 HMENU bypass if MenuItem!
-        if (el.Current.ControlType == ControlType.MenuItem && _activeHwnd != IntPtr.Zero)
-        {
-            string mname = el.Current.Name ?? "";
-            IntPtr hMenu = GetMenu(_activeHwnd);
-            if (hMenu != IntPtr.Zero)
+            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out po))
             {
-                int topCnt = GetMenuItemCount(hMenu);
-                for (int i = 0; i < topCnt; i++)
+                ((InvokePattern)po).Invoke();
+                return new Dictionary<string, object> { { "ok", true }, { "method", "uia.invoke" } };
+            }
+            if (el.Current.ControlType == ControlType.MenuItem && _activeHwnd != IntPtr.Zero)
+            {
+                string mname = el.Current.Name ?? "";
+                IntPtr hMenu = GetMenu(_activeHwnd);
+                if (hMenu != IntPtr.Zero)
                 {
-                    IntPtr sub = GetSubMenu(hMenu, i);
-                    int sc = GetMenuItemCount(sub);
-                    for (int j = 0; j < sc; j++)
+                    int topCnt = GetMenuItemCount(hMenu);
+                    for (int i = 0; i < topCnt; i++)
                     {
-                        var sb = new StringBuilder(64);
-                        GetMenuString(sub, (uint)j, sb, 64, 0x0400);
-                        if (sb.ToString().Replace("&", "").IndexOf(mname, StringComparison.OrdinalIgnoreCase) >= 0)
+                        IntPtr sub = GetSubMenu(hMenu, i);
+                        int sc = GetMenuItemCount(sub);
+                        for (int j = 0; j < sc; j++)
                         {
-                            uint cmdId = GetMenuItemID(sub, j);
-                            PostMessage(_activeHwnd, WM_COMMAND, (IntPtr)cmdId, IntPtr.Zero);
-                            return new Dictionary<string, object> { { "ok", true }, { "method", "win32.wm_command" }, { "cmdId", (int)cmdId } };
+                            var sb = new StringBuilder(64);
+                            GetMenuString(sub, (uint)j, sb, 64, 0x0400);
+                            if (sb.ToString().Replace("&", "").IndexOf(mname, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                uint cmdId = GetMenuItemID(sub, j);
+                                PostMessage(_activeHwnd, WM_COMMAND, (IntPtr)cmdId, IntPtr.Zero);
+                                return new Dictionary<string, object> { { "ok", true }, { "method", "win32.wm_command" }, { "cmdId", (int)cmdId } };
+                            }
                         }
                     }
                 }
             }
+            var r = el.Current.BoundingRectangle;
+            return DoClick(new Dictionary<string, object> { { "x", (int)(r.X + r.Width / 2) }, { "y", (int)(r.Y + r.Height / 2) } }, false);
         }
-        var r = el.Current.BoundingRectangle;
-        return DoClick(new Dictionary<string, object> { { "x", (int)(r.X + r.Width / 2) }, { "y", (int)(r.Y + r.Height / 2) } }, false);
+        catch (ElementNotAvailableException)
+        {
+            throw new InvalidOperationException("UI element for ref '" + refId + "' is no longer available. Re-run observe/inspectUI.");
+        }
     }
 
     static Dictionary<string, object> DoSetValue(Dictionary<string, object> p)
@@ -414,18 +726,24 @@ class AgyHiddenDesktopAgent
         EnsureNotPaused();
         string refId = GetStr(p, "ref", "");
         string val = GetStr(p, "value", "");
-        AutomationElement el;
-        if (!RefMap.TryGetValue(refId, out el)) throw new KeyNotFoundException("Unknown ref: " + refId);
+        var el = ResolveRef(refId, p);
         object po;
-        if (el.TryGetCurrentPattern(ValuePattern.Pattern, out po) && !((ValuePattern)po).Current.IsReadOnly)
+        try
         {
-            ((ValuePattern)po).SetValue(val);
-            return new Dictionary<string, object> { { "ok", true }, { "method", "uia.valuePattern" } };
+            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out po) && !((ValuePattern)po).Current.IsReadOnly)
+            {
+                ((ValuePattern)po).SetValue(val);
+                return new Dictionary<string, object> { { "ok", true }, { "method", "uia.valuePattern" } };
+            }
+            IntPtr target = (IntPtr)el.Current.NativeWindowHandle;
+            if (target == IntPtr.Zero) target = GetInputTarget();
+            foreach (char c in val) PostMessage(target, WM_CHAR, (IntPtr)c, IntPtr.Zero);
+            return new Dictionary<string, object> { { "ok", true }, { "method", "postMessage.wm_char" } };
         }
-        IntPtr target = (IntPtr)el.Current.NativeWindowHandle;
-        if (target == IntPtr.Zero) target = GetInputTarget();
-        foreach (char c in val) PostMessage(target, WM_CHAR, (IntPtr)c, IntPtr.Zero);
-        return new Dictionary<string, object> { { "ok", true }, { "method", "postMessage.wm_char" } };
+        catch (ElementNotAvailableException)
+        {
+            throw new InvalidOperationException("UI element for ref '" + refId + "' is no longer available. Re-run observe/inspectUI.");
+        }
     }
 
     static Dictionary<string, object> DoLaunch(Dictionary<string, object> p)
@@ -441,7 +759,6 @@ class AgyHiddenDesktopAgent
         LaunchedPids.Add(pi.dwProcessId);
         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
         Thread.Sleep(GetInt(p, "waitMs", 1200));
-        // Find real main window for this PID (skip UAC/IME overlay windows)
         IntPtr found = IntPtr.Zero;
         foreach (var h in GetVisibleTopWindows())
         {
@@ -462,9 +779,34 @@ class AgyHiddenDesktopAgent
         catch { return Encoding.Default; }
     }
 
-    static string DecodeConsoleLine(byte[] data, int offset, int count, Encoding oemEncoding, bool isCjkOem)
+    static int TrimIncompleteTrailingUtf8(byte[] data, int offset, int count)
+    {
+        if (count <= 0) return 0;
+        int end = offset + count;
+        int cont = 0;
+        int pos = end - 1;
+        while (pos >= offset && cont < 3 && (data[pos] & 0xC0) == 0x80)
+        {
+            cont++;
+            pos--;
+        }
+        if (pos < offset) return count;
+        byte lead = data[pos];
+        if (lead < 0x80) return count;
+        int expected = 0;
+        if ((lead & 0xE0) == 0xC0) expected = 2;
+        else if ((lead & 0xF0) == 0xE0) expected = 3;
+        else if ((lead & 0xF8) == 0xF0) expected = 4;
+        int actual = end - pos;
+        if (expected > 0 && actual < expected)
+            return pos - offset;
+        return count;
+    }
+
+    static string DecodeConsoleLine(byte[] data, int offset, int count, Encoding oemEncoding, bool isCjkOem, bool isTruncatedTail = false)
     {
         if (count <= 0) return "";
+        int utf8Count = isTruncatedTail ? TrimIncompleteTrailingUtf8(data, offset, count) : count;
         bool hasHighByte = false;
         for (int i = offset; i < offset + count; i++)
         {
@@ -475,7 +817,7 @@ class AgyHiddenDesktopAgent
         var strictUtf8 = new UTF8Encoding(false, true);
         try
         {
-            string s = strictUtf8.GetString(data, offset, count);
+            string s = strictUtf8.GetString(data, offset, utf8Count);
             if (!isCjkOem) return s;
             for (int i = 0; i < s.Length; i++)
             {
@@ -489,14 +831,21 @@ class AgyHiddenDesktopAgent
         }
     }
 
-    static string DecodeConsoleBytes(byte[] data)
+    static string DecodeConsoleBytes(byte[] data, bool truncated = false)
     {
         if (data == null || data.Length == 0) return "";
         if (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
-            return Encoding.UTF8.GetString(data, 3, data.Length - 3);
+        {
+            int len = truncated ? TrimIncompleteTrailingUtf8(data, 3, data.Length - 3) : (data.Length - 3);
+            return Encoding.UTF8.GetString(data, 3, len);
+        }
 
         uint oemCp = GetOEMCP();
-        if (oemCp == 65001) return Encoding.UTF8.GetString(data);
+        if (oemCp == 65001)
+        {
+            int len = truncated ? TrimIncompleteTrailingUtf8(data, 0, data.Length) : data.Length;
+            return Encoding.UTF8.GetString(data, 0, len);
+        }
         bool isCjkOem = (oemCp == 936 || oemCp == 950 || oemCp == 932 || oemCp == 949);
         Encoding oem = GetConsoleFallbackEncoding();
 
@@ -506,29 +855,42 @@ class AgyHiddenDesktopAgent
         {
             if (data[i] == (byte)'\n')
             {
-                sb.Append(DecodeConsoleLine(data, start, i - start + 1, oem, isCjkOem));
+                sb.Append(DecodeConsoleLine(data, start, i - start + 1, oem, isCjkOem, false));
                 start = i + 1;
             }
         }
         if (start < data.Length)
-            sb.Append(DecodeConsoleLine(data, start, data.Length - start, oem, isCjkOem));
+            sb.Append(DecodeConsoleLine(data, start, data.Length - start, oem, isCjkOem, truncated));
         return sb.ToString();
     }
 
-    static Thread StartStreamDrain(Stream stream, MemoryStream target)
+    static Thread StartPipeDrain(IntPtr hReadPipe, int maxBytes, BoundedDrainResult res)
     {
         var t = new Thread(() =>
         {
             try
             {
                 byte[] buf = new byte[8192];
-                int n;
-                while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                int captured = 0;
+                uint bytesRead;
+                while (ReadFile(hReadPipe, buf, (uint)buf.Length, out bytesRead, IntPtr.Zero) && bytesRead > 0)
                 {
-                    target.Write(buf, 0, n);
+                    int n = (int)bytesRead;
+                    if (captured < maxBytes)
+                    {
+                        int keep = Math.Min(n, maxBytes - captured);
+                        res.Buffer.Write(buf, 0, keep);
+                        captured += keep;
+                        if (keep < n) res.Truncated = true;
+                    }
+                    else
+                    {
+                        res.Truncated = true;
+                    }
                 }
             }
-            catch { }
+            catch (Exception ex) { res.Error = ex.Message; }
+            finally { CloseHandle(hReadPipe); }
         });
         t.IsBackground = true;
         t.Start();
@@ -541,76 +903,168 @@ class AgyHiddenDesktopAgent
         if (string.IsNullOrWhiteSpace(command))
             throw new ArgumentException("command must not be empty.");
         int timeoutMs = Math.Max(1, GetInt(p, "timeoutMs", 15000));
+        int maxOutputBytes = Math.Max(4096, GetInt(p, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES));
         string cwd = GetStr(p, "workingDir", "");
         string trimmed = command.Trim('\r', '\n');
 
-        var psi = new ProcessStartInfo("cmd.exe", "/d /s /c \"" + trimmed + "\"")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        if (!string.IsNullOrEmpty(cwd)) psi.WorkingDirectory = cwd;
+        string sysRoot = Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows";
+        string cmdExe = Path.Combine(sysRoot, "System32", "cmd.exe");
+        var cmdLine = new StringBuilder("\"" + cmdExe + "\" /d /s /c \"" + trimmed + "\"");
 
-        IntPtr hJob = CreateJobObject(IntPtr.Zero, null);
-        bool assignedToJob = false;
-        var outMs = new MemoryStream();
-        var errMs = new MemoryStream();
+        IntPtr hJob = IntPtr.Zero;
+        IntPtr hStdinRead = IntPtr.Zero, hStdinWrite = IntPtr.Zero;
+        IntPtr hStdoutRead = IntPtr.Zero, hStdoutWrite = IntPtr.Zero;
+        IntPtr hStderrRead = IntPtr.Zero, hStderrWrite = IntPtr.Zero;
+        IntPtr handleListPtr = IntPtr.Zero;
+        IntPtr attrList = IntPtr.Zero;
+        bool attrInitialized = false;
+        bool stdoutOwnedByDrain = false;
+        bool stderrOwnedByDrain = false;
+        var outDrain = new BoundedDrainResult();
+        var errDrain = new BoundedDrainResult();
+
         try
         {
-            using (var proc = Process.Start(psi))
+            hJob = CreateJobObjectW(IntPtr.Zero, null);
+            if (hJob == IntPtr.Zero)
+                throw new Exception("CreateJobObjectW failed err=" + Marshal.GetLastWin32Error());
+
+            var jinfo = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            jinfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, ref jinfo, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION))))
+                throw new Exception("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed err=" + Marshal.GetLastWin32Error());
+
+            var saPipe = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = true };
+            if (!CreatePipe(out hStdinRead, out hStdinWrite, ref saPipe, 0))
+                throw new Exception("CreatePipe(stdin) failed err=" + Marshal.GetLastWin32Error());
+            if (!CreatePipe(out hStdoutRead, out hStdoutWrite, ref saPipe, 0))
+                throw new Exception("CreatePipe(stdout) failed err=" + Marshal.GetLastWin32Error());
+            if (!CreatePipe(out hStderrRead, out hStderrWrite, ref saPipe, 0))
+                throw new Exception("CreatePipe(stderr) failed err=" + Marshal.GetLastWin32Error());
+
+            SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(hStderrRead, HANDLE_FLAG_INHERIT, 0);
+
+            IntPtr[] childHandles = new[] { hStdinRead, hStdoutWrite, hStderrWrite };
+            int handleListBytes = IntPtr.Size * childHandles.Length;
+            handleListPtr = Marshal.AllocHGlobal(handleListBytes);
+            for (int i = 0; i < childHandles.Length; i++)
+                Marshal.WriteIntPtr(handleListPtr, i * IntPtr.Size, childHandles[i]);
+
+            IntPtr listSize = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref listSize);
+            attrList = Marshal.AllocHGlobal(listSize);
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref listSize))
+                throw new Exception("InitializeProcThreadAttributeList failed err=" + Marshal.GetLastWin32Error());
+            attrInitialized = true;
+            if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handleListPtr, (IntPtr)handleListBytes, IntPtr.Zero, IntPtr.Zero))
+                throw new Exception("UpdateProcThreadAttribute(HANDLE_LIST) failed err=" + Marshal.GetLastWin32Error());
+
+            var si = new STARTUPINFOEX();
+            si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            si.StartupInfo.lpDesktop = "WinSta0\\" + _deskName;
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            si.StartupInfo.wShowWindow = SW_HIDE;
+            si.StartupInfo.hStdInput = hStdinRead;
+            si.StartupInfo.hStdOutput = hStdoutWrite;
+            si.StartupInfo.hStdError = hStderrWrite;
+            si.lpAttributeList = attrList;
+
+            PROCESS_INFORMATION pi;
+            uint createFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
+            string effCwd = string.IsNullOrEmpty(cwd) ? null : cwd;
+            if (!CreateProcessW(cmdExe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, createFlags, IntPtr.Zero, effCwd, ref si, out pi))
+                throw new Exception("CreateProcessW(cmd.exe) failed err=" + Marshal.GetLastWin32Error());
+
+            CloseHandle(hStdinRead); hStdinRead = IntPtr.Zero;
+            CloseHandle(hStdinWrite); hStdinWrite = IntPtr.Zero;
+            CloseHandle(hStdoutWrite); hStdoutWrite = IntPtr.Zero;
+            CloseHandle(hStderrWrite); hStderrWrite = IntPtr.Zero;
+
+            bool resumed = false;
+            try
             {
-                if (proc == null) throw new Exception("Failed to start cmd.exe.");
-                if (hJob != IntPtr.Zero)
-                {
-                    try { assignedToJob = AssignProcessToJobObject(hJob, proc.Handle); }
-                    catch { assignedToJob = false; }
-                }
+                if (!AssignProcessToJobObject(hJob, pi.hProcess))
+                    throw new Exception("AssignProcessToJobObject failed err=" + Marshal.GetLastWin32Error());
 
-                Thread tOut = StartStreamDrain(proc.StandardOutput.BaseStream, outMs);
-                Thread tErr = StartStreamDrain(proc.StandardError.BaseStream, errMs);
+                Thread tOut = StartPipeDrain(hStdoutRead, maxOutputBytes, outDrain);
+                stdoutOwnedByDrain = true;
+                Thread tErr = StartPipeDrain(hStderrRead, maxOutputBytes, errDrain);
+                stderrOwnedByDrain = true;
 
-                bool exited = proc.WaitForExit(timeoutMs);
-                if (!exited)
-                {
-                    if (assignedToJob && hJob != IntPtr.Zero)
-                        TerminateJobObject(hJob, 1);
-                    try { if (!proc.HasExited) proc.Kill(); } catch { }
-                    try { proc.WaitForExit(1500); } catch { }
-                }
+                if (ResumeThread(pi.hThread) == uint.MaxValue)
+                    throw new Exception("ResumeThread failed err=" + Marshal.GetLastWin32Error());
+                resumed = true;
 
-                tOut.Join(2000);
-                tErr.Join(2000);
+                uint waitRes = WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
+                if (waitRes == WAIT_FAILED)
+                    throw new Exception("WaitForSingleObject failed err=" + Marshal.GetLastWin32Error());
+
+                bool timedOut = (waitRes == WAIT_TIMEOUT);
+                uint rawExit = 0;
+                if (!timedOut)
+                    GetExitCodeProcess(pi.hProcess, out rawExit);
+
+                TerminateJobObject(hJob, timedOut ? 1u : rawExit);
+                WaitForSingleObject(pi.hProcess, 1500);
+
+                tOut.Join(2500);
+                tErr.Join(2500);
 
                 return new Dictionary<string, object>
                 {
-                    { "exitCode", exited ? proc.ExitCode : -1 },
-                    { "timedOut", !exited },
-                    { "stdout", DecodeConsoleBytes(outMs.ToArray()) },
-                    { "stderr", DecodeConsoleBytes(errMs.ToArray()) }
+                    { "exitCode", timedOut ? -1 : unchecked((int)rawExit) },
+                    { "timedOut", timedOut },
+                    { "stdout", DecodeConsoleBytes(outDrain.Buffer.ToArray(), outDrain.Truncated) },
+                    { "stderr", DecodeConsoleBytes(errDrain.Buffer.ToArray(), errDrain.Truncated) },
+                    { "stdoutTruncated", outDrain.Truncated },
+                    { "stderrTruncated", errDrain.Truncated }
                 };
+            }
+            catch
+            {
+                if (!resumed) TerminateProcess(pi.hProcess, 1);
+                TerminateJobObject(hJob, 1);
+                throw;
+            }
+            finally
+            {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
             }
         }
         finally
         {
+            if (hStdinRead != IntPtr.Zero) CloseHandle(hStdinRead);
+            if (hStdinWrite != IntPtr.Zero) CloseHandle(hStdinWrite);
+            if (hStdoutWrite != IntPtr.Zero) CloseHandle(hStdoutWrite);
+            if (hStderrWrite != IntPtr.Zero) CloseHandle(hStderrWrite);
+            if (!stdoutOwnedByDrain && hStdoutRead != IntPtr.Zero) CloseHandle(hStdoutRead);
+            if (!stderrOwnedByDrain && hStderrRead != IntPtr.Zero) CloseHandle(hStderrRead);
+            if (attrInitialized) DeleteProcThreadAttributeList(attrList);
+            if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+            if (handleListPtr != IntPtr.Zero) Marshal.FreeHGlobal(handleListPtr);
             if (hJob != IntPtr.Zero) CloseHandle(hJob);
-            outMs.Dispose();
-            errMs.Dispose();
+            outDrain.Buffer.Dispose();
+            errDrain.Buffer.Dispose();
         }
     }
 
-    static Dictionary<string, object> Dispatch(Dictionary<string, object> req)
+    static Dictionary<string, object> DispatchOnDesktopThread(string m, Dictionary<string, object> p)
     {
-        if (GetStr(req, "token", "") != _token) throw new UnauthorizedAccessException("Invalid token");
-        string m = GetStr(req, "method", "");
-        var p = req.ContainsKey("params") && req["params"] is Dictionary<string, object>
-            ? (Dictionary<string, object>)req["params"] : new Dictionary<string, object>();
         switch (m)
         {
-            case "ping": return new Dictionary<string, object> { { "backend", "hidden_desktop" }, { "desktop", _deskName }, { "screenWidth", _width }, { "screenHeight", _height }, { "inputDesktop", "Default" }, { "paused", _paused } };
             case "observe":
-                var obs = new Dictionary<string, object> { { "screen", new Dictionary<string, int> { { "width", _width }, { "height", _height } } }, { "paused", _paused }, { "windows", DoListWindows() }, { "ui", DoInspectUI(p) } };
+                var ui = DoInspectUI(p);
+                var obs = new Dictionary<string, object>
+                {
+                    { "screen", new Dictionary<string, int> { { "width", _width }, { "height", _height } } },
+                    { "paused", _paused },
+                    { "uiGeneration", ui["uiGeneration"] },
+                    { "windows", DoListWindows() },
+                    { "ui", ui }
+                };
                 if (GetBool(p, "includeScreenshot", true)) obs["screenshot"] = DoScreenshot(p);
                 return obs;
             case "screenshot": return DoScreenshot(p);
@@ -647,14 +1101,110 @@ class AgyHiddenDesktopAgent
             case "invoke": return DoInvoke(p);
             case "setValue": return DoSetValue(p);
             case "launch": return DoLaunch(p);
-            case "exec": return DoExec(p);
-            case "pause": _paused = true; return new Dictionary<string, object> { { "paused", true } };
-            case "resume": _paused = false; return new Dictionary<string, object> { { "paused", false } };
+            default: throw new NotSupportedException("Unknown method: " + m);
+        }
+    }
+
+    static Dictionary<string, object> Dispatch(Dictionary<string, object> req)
+    {
+        if (!FixedTimeEquals(GetStr(req, "token", ""), _token)) throw new UnauthorizedAccessException("Invalid token");
+        string m = GetStr(req, "method", "");
+        var p = req.ContainsKey("params") && req["params"] is Dictionary<string, object>
+            ? (Dictionary<string, object>)req["params"] : new Dictionary<string, object>();
+
+        switch (m)
+        {
+            case "ping":
+                return new Dictionary<string, object>
+                {
+                    { "backend", "hidden_desktop" },
+                    { "desktop", _deskName },
+                    { "screenWidth", _width },
+                    { "screenHeight", _height },
+                    { "inputDesktop", "Default" },
+                    { "paused", _paused },
+                    { "uiGeneration", Interlocked.Read(ref _uiGeneration) }
+                };
+            case "pause":
+                _paused = true;
+                return new Dictionary<string, object> { { "paused", true } };
+            case "resume":
+                _paused = false;
+                return new Dictionary<string, object> { { "paused", false } };
+            case "exec":
+                return DoExec(p);
             case "shutdown":
                 _running = false;
+                DesktopQueue.CompleteAdding();
                 if (_listener != null) { try { _listener.Stop(); } catch { } }
                 return new Dictionary<string, object> { { "ok", true } };
-            default: throw new NotSupportedException("Unknown method: " + m);
+        }
+
+        // Marshal all desktop-bound GUI/UIA operations onto the dedicated _hDesk worker thread!
+        var item = new DesktopWorkItem { Action = () => DispatchOnDesktopThread(m, p) };
+        try
+        {
+            DesktopQueue.Add(item);
+        }
+        catch (InvalidOperationException)
+        {
+            throw new ObjectDisposedException("Hidden desktop agent is shutting down.");
+        }
+        item.Done.Wait();
+        if (item.Error != null) throw item.Error;
+        return item.Result;
+    }
+
+    static void HandleClientConnection(TcpClient c)
+    {
+        try
+        {
+            using (c)
+            {
+                c.NoDelay = true;
+                c.ReceiveTimeout = AUTH_FIRST_FRAME_MS;
+                c.SendTimeout = 30000;
+                using (var s = c.GetStream())
+                using (var r = new StreamReader(s, Encoding.UTF8))
+                using (var w = new StreamWriter(s, new UTF8Encoding(false)) { AutoFlush = true })
+                {
+                    var json = GetJson();
+                    bool authenticated = false;
+                    string line;
+                    while (_running && (line = ReadBoundedLine(c, r, MAX_RPC_LINE_CHARS, authenticated ? IDLE_KEEPALIVE_MS : AUTH_FIRST_FRAME_MS, MAX_FRAME_DEADLINE_MS)) != null)
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        var resp = new Dictionary<string, object>();
+                        bool closeAfterReply = false;
+                        try
+                        {
+                            var req = json.Deserialize<Dictionary<string, object>>(line);
+                            if (req == null) throw new ArgumentException("Empty JSON object.");
+                            resp["ok"] = true;
+                            resp["result"] = Dispatch(req);
+                            authenticated = true;
+                        }
+                        catch (UnauthorizedAccessException ex)
+                        {
+                            resp["ok"] = false;
+                            resp["error"] = ex.Message;
+                            closeAfterReply = !authenticated;
+                        }
+                        catch (Exception ex) { resp["ok"] = false; resp["error"] = ex.Message; }
+                        w.WriteLine(json.Serialize(resp));
+                        if (closeAfterReply) break;
+                    }
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+        catch (TimeoutException) { }
+        catch { }
+        finally
+        {
+            Interlocked.Decrement(ref _activeConns);
         }
     }
 
@@ -662,8 +1212,10 @@ class AgyHiddenDesktopAgent
     {
         SetProcessDPIAware();
         int port = 0;
+        bool stdinMode = false;
         if (args.Length >= 1 && args[0] == "--stdin")
         {
+            stdinMode = true;
             string cfgRaw = Console.In.ReadToEnd();
             if (string.IsNullOrWhiteSpace(cfgRaw))
             {
@@ -671,7 +1223,7 @@ class AgyHiddenDesktopAgent
                 Environment.Exit(2);
                 return;
             }
-            var cfg = Json.Deserialize<Dictionary<string, object>>(cfgRaw);
+            var cfg = GetJson().Deserialize<Dictionary<string, object>>(cfgRaw);
             if (cfg == null)
             {
                 Console.Error.WriteLine("AgyHiddenDesktopAgent: invalid --stdin JSON config.");
@@ -682,14 +1234,14 @@ class AgyHiddenDesktopAgent
             _token = GetStr(cfg, "token", "");
             _width = GetInt(cfg, "width", 1280);
             _height = GetInt(cfg, "height", 800);
-            if (port <= 0 || string.IsNullOrEmpty(_token))
+            if (port < 0 || string.IsNullOrEmpty(_token))
             {
-                Console.Error.WriteLine("AgyHiddenDesktopAgent: --stdin config requires valid port and token.");
+                Console.Error.WriteLine("AgyHiddenDesktopAgent: --stdin config requires valid port (>=0) and token.");
                 Environment.Exit(2);
                 return;
             }
         }
-        else if (args.Length >= 2 && int.TryParse(args[0], out port) && port > 0 && !string.IsNullOrEmpty(args[1]))
+        else if (args.Length >= 2 && int.TryParse(args[0], out port) && port >= 0 && !string.IsNullOrEmpty(args[1]))
         {
             _token = args[1];
             int w, h;
@@ -707,57 +1259,79 @@ class AgyHiddenDesktopAgent
         _hDesk = CreateDesktop(_deskName, IntPtr.Zero, IntPtr.Zero, 0, DESKTOP_ALL, IntPtr.Zero);
         if (_hDesk == IntPtr.Zero) throw new Exception("CreateDesktop failed: " + Marshal.GetLastWin32Error());
 
-        // Run TCP server inside a clean MTA worker thread bound to _hDesk!
-        var t = new Thread(() =>
+        // Dedicated MTA desktop-bound worker thread handles all GUI/UIA work while TCP accepts run concurrently.
+        var desktopReady = new ManualResetEventSlim(false);
+        Exception desktopInitError = null;
+        var desktopThread = new Thread(() =>
         {
-            if (!SetThreadDesktop(_hDesk)) throw new Exception("SetThreadDesktop failed: " + Marshal.GetLastWin32Error());
-            var listener = new TcpListener(IPAddress.Loopback, port);
-            listener.Start();
-            _listener = listener;
-            while (_running)
+            try
             {
-                TcpClient c;
-                try { c = listener.AcceptTcpClient(); }
-                catch (SocketException) { if (!_running) break; continue; }
-                catch (ObjectDisposedException) { break; }
-
-                try
-                {
-                    using (c)
-                    {
-                        c.NoDelay = true;
-                        c.ReceiveTimeout = 30000;
-                        c.SendTimeout = 30000;
-                        using (var s = c.GetStream())
-                        using (var r = new StreamReader(s, Encoding.UTF8))
-                        using (var w = new StreamWriter(s, new UTF8Encoding(false)) { AutoFlush = true })
-                        {
-                            string line;
-                            while (_running && (line = r.ReadLine()) != null)
-                            {
-                                if (string.IsNullOrWhiteSpace(line)) continue;
-                                var resp = new Dictionary<string, object>();
-                                try
-                                {
-                                    var req = Json.Deserialize<Dictionary<string, object>>(line);
-                                    if (req == null) throw new ArgumentException("Empty JSON object.");
-                                    resp["ok"] = true;
-                                    resp["result"] = Dispatch(req);
-                                }
-                                catch (Exception ex) { resp["ok"] = false; resp["error"] = ex.Message; }
-                                w.WriteLine(Json.Serialize(resp));
-                            }
-                        }
-                    }
-                }
-                catch (IOException) { }
-                catch (SocketException) { }
-                catch (ObjectDisposedException) { }
+                if (!SetThreadDesktop(_hDesk))
+                    throw new Exception("SetThreadDesktop failed: " + Marshal.GetLastWin32Error());
             }
-            try { listener.Stop(); } catch { }
+            catch (Exception ex)
+            {
+                desktopInitError = ex;
+                desktopReady.Set();
+                return;
+            }
+            desktopReady.Set();
+            foreach (var item in DesktopQueue.GetConsumingEnumerable())
+            {
+                try { item.Result = item.Action(); }
+                catch (Exception ex) { item.Error = ex; }
+                finally { item.Done.Set(); }
+            }
         });
-        t.Start();
-        t.Join();
+        desktopThread.Start();
+        desktopReady.Wait();
+        if (desktopInitError != null) throw desktopInitError;
+
+        TcpListener listener;
+        try
+        {
+            listener = new TcpListener(IPAddress.Loopback, port);
+            listener.Server.ExclusiveAddressUse = true;
+            listener.Start();
+        }
+        catch (SocketException)
+        {
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Server.ExclusiveAddressUse = true;
+            listener.Start();
+        }
+        int boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _listener = listener;
+
+        // Publish actual bound port on stdout for zero-TOCTOU parent readiness handshake!
+        if (stdinMode)
+        {
+            Console.Out.WriteLine(GetJson().Serialize(new Dictionary<string, object> { { "ready", true }, { "port", boundPort } }));
+            Console.Out.Flush();
+        }
+
+        while (_running)
+        {
+            TcpClient c;
+            try { c = listener.AcceptTcpClient(); }
+            catch (SocketException) { if (!_running) break; continue; }
+            catch (ObjectDisposedException) { break; }
+            if (Interlocked.Increment(ref _activeConns) > MAX_CONCURRENT_CONNS)
+            {
+                Interlocked.Decrement(ref _activeConns);
+                try { c.Close(); } catch { }
+                continue;
+            }
+            if (!ThreadPool.QueueUserWorkItem(_ => HandleClientConnection(c)))
+            {
+                Interlocked.Decrement(ref _activeConns);
+                try { c.Close(); } catch { }
+            }
+        }
+
+        try { listener.Stop(); } catch { }
+        DesktopQueue.CompleteAdding();
+        desktopThread.Join(3000);
 
         foreach (uint pid in LaunchedPids)
         {

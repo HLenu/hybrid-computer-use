@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import secrets
-import shutil
 import subprocess
 import threading
 import time
@@ -30,10 +29,12 @@ from .win32_utils import (
     assert_no_reparse_segments,
     atomic_write_json,
     is_path_within,
-    is_reparse_point,
-    open_verified_regular_file_for_read,
     reject_unsafe_path_syntax,
     release_exclusive_lock_file,
+    resolve_bin_dir,
+    resolve_verified_workspace_root,
+    safe_download_file_from_workspace,
+    safe_upload_file_to_workspace,
     validate_sandbox_computer_id,
 )
 
@@ -84,7 +85,7 @@ class IsolatedSandboxBackend(ComputerBackend):
         self.shared_root = Path(shared_root)
         self.sandbox_root = self.shared_root / "sandbox"
         self.sessions_dir = self.shared_root / "sessions"
-        self.bin_dir = Path(bin_dir) if bin_dir else Path(__file__).resolve().parents[2] / "bin"
+        self.bin_dir = resolve_bin_dir(bin_dir)
         self.runner_exe = self.bin_dir / "AgySandboxRunner.exe"
 
         self.memory_limit_mb = int(memory_limit_mb)
@@ -320,6 +321,7 @@ class IsolatedSandboxBackend(ComputerBackend):
         executable: str = "",
         arguments: str = "",
         extra_env: Optional[Dict[str, str]] = None,
+        max_output_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
         self._require_created()
         if self._paused:
@@ -329,8 +331,16 @@ class IsolatedSandboxBackend(ComputerBackend):
         if not executable and (not isinstance(command, str) or not command.strip()):
             raise ValueError("command must be a non-empty string.")
         eff_timeout_ms = max(50, int(timeout_ms))
+        if max_output_bytes is not None:
+            eff_max_output = max(4096, min(self.max_output_bytes, int(max_output_bytes)))
+        else:
+            eff_max_output = self.max_output_bytes
 
-        ws_root = self.workspace_dir.resolve()
+        ws_root = resolve_verified_workspace_root(
+            self.workspace_dir,
+            trusted_parent=self.sandbox_dir,
+            create=False,
+        )
         if working_dir:
             reject_unsafe_path_syntax(working_dir, "working_dir", allow_absolute=True)
             raw_wd = Path(working_dir)
@@ -364,7 +374,7 @@ class IsolatedSandboxBackend(ComputerBackend):
                     "timeoutMs": eff_timeout_ms,
                     "memoryLimitMb": self.memory_limit_mb,
                     "maxProcesses": self.max_processes,
-                    "maxOutputBytes": self.max_output_bytes,
+                    "maxOutputBytes": eff_max_output,
                     "allowNetwork": self.allow_network,
                 }
                 if extra_env:
@@ -392,134 +402,42 @@ class IsolatedSandboxBackend(ComputerBackend):
     def uploadFile(self, host_path: str, dest_name: str = "") -> Dict[str, Any]:
         """Inject a host file into this sandbox's isolated workspace (blocks traversal & symlink targets)."""
         self._require_created()
-        reject_unsafe_path_syntax(host_path, "host_path", allow_absolute=True)
-        src = Path(host_path).resolve()
-        if not src.is_file():
-            raise FileNotFoundError(f"Host file not found: {src}")
-
         self._on_activity_start()
         try:
             # Serialize file upload against exec() so sandboxed processes cannot swap directories mid-copy.
             with self._exec_lock:
                 self._require_created()
-                ws_root = self.workspace_dir.resolve()
-                if dest_name:
-                    reject_unsafe_path_syntax(dest_name, "dest_name", allow_absolute=False)
-                    rel = Path(dest_name)
-                    if rel.is_absolute() or ".." in rel.parts:
-                        raise ValueError(f"Path traversal blocked in dest_name: {dest_name!r}")
-                    raw_dst = ws_root / rel
-                else:
-                    raw_dst = ws_root / src.name
-
-                # Block symlinks/junctions anywhere along the destination path (including existing leaf symlink).
-                assert_no_reparse_segments(ws_root, raw_dst, allow_missing_tail=True)
-                dst = raw_dst.resolve()
-                if not is_path_within(dst, ws_root):
-                    raise ValueError(
-                        f"Path traversal blocked: upload destination {dst} escapes sandbox workspace {ws_root}"
-                    )
-                if is_reparse_point(dst):
-                    raise ValueError(f"Refusing to overwrite symlink/reparse point in sandbox: {dst}")
-
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                assert_no_reparse_segments(ws_root, dst.parent, allow_missing_tail=False)
-
-                # Copy via unique temp file then atomic replace so an untrusted symlink can never be truncated.
-                tmp_dst = dst.parent / f".agy_up_{os.getpid()}_{secrets.token_hex(4)}.tmp"
-                try:
-                    shutil.copy2(src, tmp_dst)
-                    os.replace(tmp_dst, dst)
-                except Exception:
-                    try:
-                        if tmp_dst.exists():
-                            tmp_dst.unlink()
-                    except OSError:
-                        pass
-                    raise
-                return {
-                    "ok": True,
-                    "hostPath": str(src),
-                    "agentPath": str(dst),
-                    "bytes": dst.stat().st_size,
-                }
+                return safe_upload_file_to_workspace(
+                    self.workspace_dir,
+                    host_path,
+                    dest_name=dest_name,
+                    trusted_parent=self.sandbox_dir,
+                )
         finally:
             self._on_activity_end()
 
     def downloadFile(self, agent_path: str, host_dest: str) -> Dict[str, Any]:
         """Export a regular file strictly from this sandbox's workspace to host_dest (TOCTOU-safe)."""
         self._require_created()
-        reject_unsafe_path_syntax(agent_path, "agent_path", allow_absolute=True)
-        reject_unsafe_path_syntax(host_dest, "host_dest", allow_absolute=True)
-
         self._on_activity_start()
         try:
             # Serialize file download against exec() to prevent concurrent workspace mutations during export.
             with self._exec_lock:
                 self._require_created()
-                ws_root = self.workspace_dir.resolve()
-                raw_agent = Path(agent_path)
-                candidate = raw_agent if raw_agent.is_absolute() else (ws_root / raw_agent)
-
-                # Pre-check containment before opening so callers cannot probe outside workspace.
-                resolved_pre = candidate.resolve()
-                if not is_path_within(resolved_pre, ws_root):
-                    raise ValueError(
-                        f"Path traversal blocked: agent_path {agent_path!r} resolves to {resolved_pre}, "
-                        f"outside sandbox workspace {ws_root}"
-                    )
-
-                dst = Path(host_dest).resolve()
-                if self.allowed_download_roots is not None:
-                    if not any(is_path_within(dst, root) for root in self.allowed_download_roots):
-                        raise ValueError(f"Download destination {dst} is outside allowed host roots.")
-
                 protected_dirs = [
                     Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve(),
                     (Path(os.environ.get("LOCALAPPDATA", "")) / "AgyComputer").resolve(),
                     self.sessions_dir.resolve(),
                     self.sandbox_root.resolve(),
                 ]
-                for pdir in protected_dirs:
-                    if is_path_within(dst, pdir, allow_equal=True):
-                        raise ValueError(f"Refusing to overwrite protected host path: {dst}")
-
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                # Open with FILE_FLAG_OPEN_REPARSE_POINT + verify handle attributes, link count, and final path.
-                fd, final_src, expected_size = open_verified_regular_file_for_read(ws_root, candidate)
-                tmp_host = dst.parent / f".agy_dl_{os.getpid()}_{secrets.token_hex(4)}.tmp"
-                written = 0
-                fd_wrapped = False
-                try:
-                    with os.fdopen(fd, "rb") as src_fh:
-                        fd_wrapped = True
-                        with open(tmp_host, "wb") as dst_fh:
-                            while True:
-                                chunk = src_fh.read(65536)
-                                if not chunk:
-                                    break
-                                dst_fh.write(chunk)
-                                written += len(chunk)
-                    os.replace(tmp_host, dst)
-                except Exception:
-                    if not fd_wrapped:
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                    try:
-                        if tmp_host.exists():
-                            tmp_host.unlink()
-                    except OSError:
-                        pass
-                    raise
-
-                return {
-                    "ok": True,
-                    "agentPath": str(final_src),
-                    "hostPath": str(dst),
-                    "bytes": written if written else expected_size,
-                }
+                return safe_download_file_from_workspace(
+                    self.workspace_dir,
+                    agent_path,
+                    host_dest,
+                    protected_dirs=protected_dirs,
+                    allowed_download_roots=self.allowed_download_roots,
+                    trusted_parent=self.sandbox_dir,
+                )
         finally:
             self._on_activity_end()
 
@@ -634,7 +552,7 @@ class IsolatedSandboxBackend(ComputerBackend):
         timeout_sec: float = 20.0,
     ) -> Dict[str, Any]:
         """Sweep orphan Agy.Sandbox.* AppContainer profiles and dead sandbox directories."""
-        bdir = Path(bin_dir) if bin_dir else Path(__file__).resolve().parents[2] / "bin"
+        bdir = resolve_bin_dir(bin_dir)
         exe = bdir / "AgySandboxRunner.exe"
         sandbox_root = Path(shared_root) / "sandbox"
         if not exe.exists():
@@ -673,10 +591,20 @@ class IsolatedSandboxBackend(ComputerBackend):
         max_depth: int = 5,
         max_elements: int = 120,
         annotate: bool = False,
+        image_format: str = "png",
+        image_quality: int = 75,
+        image_scale: float = 1.0,
     ) -> Dict[str, Any]:
         return self._unsupported_gui("observe")
 
-    def screenshot(self, save_path: Optional[str] = None, include_base64: bool = True) -> Dict[str, Any]:
+    def screenshot(
+        self,
+        save_path: Optional[str] = None,
+        include_base64: bool = True,
+        image_format: str = "png",
+        image_quality: int = 75,
+        image_scale: float = 1.0,
+    ) -> Dict[str, Any]:
         return self._unsupported_gui("screenshot")
 
     def listWindows(self) -> List[Dict[str, Any]]:
@@ -711,10 +639,16 @@ class IsolatedSandboxBackend(ComputerBackend):
     def key(self, key: str) -> Dict[str, Any]:
         return self._unsupported_gui("key")
 
-    def invoke(self, ref: str) -> Dict[str, Any]:
+    def invoke(self, ref: str, ui_generation: Optional[int] = None) -> Dict[str, Any]:
         return self._unsupported_gui("invoke")
 
-    def setValue(self, ref: str, value: str, replace: bool = True) -> Dict[str, Any]:
+    def setValue(
+        self,
+        ref: str,
+        value: str,
+        replace: bool = True,
+        ui_generation: Optional[int] = None,
+    ) -> Dict[str, Any]:
         return self._unsupported_gui("setValue")
 
     def launch(

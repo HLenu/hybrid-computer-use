@@ -73,28 +73,60 @@ $encBytes = [System.Security.Cryptography.ProtectedData]::Protect($plainBytes, $
 [System.IO.File]::WriteAllBytes($credFile, $encBytes)
 Write-Output "[3/5] Credential encrypted with DPAPI (CurrentUser) -> $credFile"
 
-# 4. Create ACL-hardened shared runtime & file-transfer directory
+# 4. Create ACL-hardened control-plane vs workspace directories (purge stale ACEs on re-run!)
+#    - SharedRoot: agent user gets Traverse/Read (This folder only, NO inheritance, NO write)
+#    - sessions\ & sandbox\: host/SYSTEM/Admins ONLY (ZERO access for agent user!)
+#    - workspace\: agent user gets Modify (OI)(CI)
 $workspaceDir = Join-Path $SharedRoot "workspace"
+$sessionsDir = Join-Path $SharedRoot "sessions"
+$sandboxDir = Join-Path $SharedRoot "sandbox"
+New-Item -ItemType Directory -Path $SharedRoot -Force | Out-Null
 New-Item -ItemType Directory -Path $workspaceDir -Force | Out-Null
+New-Item -ItemType Directory -Path $sessionsDir -Force | Out-Null
+New-Item -ItemType Directory -Path $sandboxDir -Force | Out-Null
 
-$acl = Get-Acl $SharedRoot
-$acl.SetAccessRuleProtection($true, $false) # Disable inherited broad Users access
 $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+$noInherit = [System.Security.AccessControl.InheritanceFlags]::None
 $prop = [System.Security.AccessControl.PropagationFlags]::None
 $allow = [System.Security.AccessControl.AccessControlType]::Allow
-
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$rules = @(
+
+function Set-CleanDirAcl {
+    param(
+        [string]$Path,
+        [System.Security.AccessControl.FileSystemAccessRule[]]$Rules
+    )
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($r in $Rules) { $sec.AddAccessRule($r) }
+    Set-Acl -Path $Path -AclObject $sec
+}
+
+$adminRules = @(
     (New-Object System.Security.AccessControl.FileSystemAccessRule("NT AUTHORITY\SYSTEM", "FullControl", $inherit, $prop, $allow)),
     (New-Object System.Security.AccessControl.FileSystemAccessRule("BUILTIN\Administrators", "FullControl", $inherit, $prop, $allow)),
-    (New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", $inherit, $prop, $allow)),
+    (New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, "FullControl", $inherit, $prop, $allow))
+)
+
+# SharedRoot: agent user can only traverse/read non-inherited root (cannot write/delete or inherit into sessions/sandbox)
+$rootRules = $adminRules + @(
+    (New-Object System.Security.AccessControl.FileSystemAccessRule("$env:COMPUTERNAME\$Username", "ReadAndExecute", $noInherit, $prop, $allow))
+)
+Set-CleanDirAcl -Path $SharedRoot -Rules $rootRules
+
+# Control-plane metadata & AppContainer sandboxes: completely sealed from AgyDesktopAgent!
+Set-CleanDirAcl -Path $sessionsDir -Rules $adminRules
+Set-CleanDirAcl -Path $sandboxDir -Rules $adminRules
+
+# Workspace: agent user has Modify strictly under workspace\
+$wsRules = $adminRules + @(
     (New-Object System.Security.AccessControl.FileSystemAccessRule("$env:COMPUTERNAME\$Username", "Modify", $inherit, $prop, $allow))
 )
-foreach ($r in $rules) { $acl.AddAccessRule($r) }
-Set-Acl -Path $SharedRoot -AclObject $acl
+Set-CleanDirAcl -Path $workspaceDir -Rules $wsRules
+
 # Ensure the agent user can read/execute the repo bin folder
 icacls (Join-Path $repoRoot "bin") /grant "${Username}:(OI)(CI)RX" /Q | Out-Null
-Write-Output "[4/5] ACL-hardened shared root & workspace ready -> $SharedRoot"
+Write-Output "[4/5] ACL-hardened directories ready (root=RX-only, sessions/sandbox=sealed, workspace=Modify) -> $SharedRoot"
 
 # 5. Register ONE non-SYSTEM At-Logon Scheduled Task running as $Username (RunLevel=Limited)
 $bootFile = Join-Path $SharedRoot "session_boot.json"

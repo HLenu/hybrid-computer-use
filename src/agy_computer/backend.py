@@ -35,6 +35,9 @@ class ComputerBackend(ABC):
         max_depth: int = 5,
         max_elements: int = 120,
         annotate: bool = False,
+        image_format: str = "png",
+        image_quality: int = 75,
+        image_scale: float = 1.0,
     ) -> Dict[str, Any]:
         """Combined observation: open windows + foreground UIA tree (with short refs e1..eN) + optional screenshot."""
 
@@ -43,6 +46,9 @@ class ComputerBackend(ABC):
         self,
         save_path: Optional[str] = None,
         include_base64: bool = True,
+        image_format: str = "png",
+        image_quality: int = 75,
+        image_scale: float = 1.0,
     ) -> Dict[str, Any]:
         """Capture the isolated desktop screen."""
 
@@ -88,11 +94,17 @@ class ComputerBackend(ABC):
         """Send a key or key combination (e.g. 'Enter', 'Ctrl+S', 'Alt+F4')."""
 
     @abstractmethod
-    def invoke(self, ref: str) -> Dict[str, Any]:
+    def invoke(self, ref: str, ui_generation: Optional[int] = None) -> Dict[str, Any]:
         """Invoke a semantic UI element by ref (UIA Invoke/ExpandCollapse/Toggle/Select first, click fallback)."""
 
     @abstractmethod
-    def setValue(self, ref: str, value: str, replace: bool = True) -> Dict[str, Any]:
+    def setValue(
+        self,
+        ref: str,
+        value: str,
+        replace: bool = True,
+        ui_generation: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Set text value on a semantic UI element by ref (UIA ValuePattern first, focus+type fallback)."""
 
     @abstractmethod
@@ -111,6 +123,7 @@ class ComputerBackend(ABC):
         command: str,
         working_dir: str = "",
         timeout_ms: int = 15000,
+        max_output_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Execute a shell command inside the isolated desktop and return exitCode, stdout, stderr."""
 
@@ -121,3 +134,7 @@ class ComputerBackend(ABC):
     @abstractmethod
     def resume(self) -> Dict[str, Any]:
         """Resume agent actions."""
+
+    def getStatus(self) -> Dict[str, Any]:
+        """Return backend health and status metadata."""
+        raise NotImplementedError("getStatus() is not implemented by this backend.")

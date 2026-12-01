@@ -5,17 +5,19 @@ description: Operate an isolated Windows computer (separate Child Session deskto
 
 # hybrid-computer-use (MCP server `agy-windows-computer`, 25 tools)
 
-Server command: `agy-computer-mcp` (or `python -m agy_computer.mcp_server`). Windows only. Requires `native\build.ps1` and `pip install -e .` from the repo root.
+Server command: `agy-computer-mcp` (or `python -m agy_computer.mcp_server`). Windows only. Requires `native\build.ps1` and `pip install .` (including `--user` or `-e .`; resolves binaries via `resolve_bin_dir()` or `AGY_COMPUTER_BIN_DIR`). Upgrading from v0.3.0: re-run elevated `scripts\setup_agent_env.ps1` once so `sessions\` and `sandbox\` are ACL-sealed.
 
-## 1. Pick a backend (no auto-routing: YOU choose in `computer_create`)
+## 1. Pick a backend (explicit or `backend="auto"`)
+
+`computer_create` accepts an explicit `backend` or `backend="auto"` with structured hints: `task_hint`, `requires_gui`, `untrusted`, `needs_preview`, `needs_full_gui`. Security invariant: `untrusted=true` **never** falls back to non-isolated `hidden_desktop`.
 
 | Need | `backend` | Why |
 | :--- | :--- | :--- |
-| Real GUI apps, menus, drag, SendInput, UIA, GPU/Chromium, human take-over | `child_session` (default) | Full separate Windows session as a least-privilege local user. Cold start ~16-21 s, ~1.5 GB RAM resident, only **1 active at a time**. Hot reconnect ~25-50 ms with `keep_session_alive=true`. |
+| Real GUI apps, menus, drag, SendInput, UIA, GPU/Chromium, human take-over | `child_session` (default) | Full separate Windows session as a least-privilege local user. Cold start ~15.7–18.9 s (reused profile), ~1.5 GB RAM resident, only **1 active at a time**. Hot reconnect ~9–27 ms with `keep_session_alive=true`. |
 | Run untrusted CLI / script / unzip / analyze files, no GUI | `sandbox` | AppContainer + JobObject, zero restart. Create ~0.2 s, exec ~55 ms, idle RAM 0 MB, many instances in parallel, does not use the Child Session slot. |
 | Very cheap, short GUI probe where SendInput/real menus are not needed | `hidden_desktop` | `CreateDesktopW`, <50 ms, ~0 MB. PostMessage/UIA only; no SendInput, classic Win32 menus and mouse-capture drags may fail. |
 
-Rule of thumb: GUI needed -> `child_session`. Pure command/file work, or anything untrusted -> `sandbox`. Never use `sandbox` for GUI.
+Rule of thumb: GUI needed -> `child_session`. Pure command/file work, or anything untrusted -> `sandbox` (or `backend="auto"` with `untrusted=true`). Never use `sandbox` for GUI. Use `source_computer_id` + `copy_files` in `computer_create` to hand off verified regular files between transfer-capable backends (`sandbox` <-> `child_session`, excluding `hidden_desktop`).
 
 ### `sandbox` capability boundary
 - Works: `computer_exec`, `computer_upload_file`, `computer_download_file`, `computer_status`, `computer_pause/resume`, `computer_list`, `computer_reclaim`, `computer_destroy`.
@@ -32,23 +34,23 @@ Rule of thumb: GUI needed -> `child_session`. Pure command/file work, or anythin
 
 ## 2. Tools (all accept optional `computer_id`, default `"default"`, except the two pool tools)
 
-Lifecycle: `computer_create`, `computer_destroy`, `computer_status`
+Lifecycle: `computer_create` (supports `backend="auto"` + hints, `source_computer_id` + `copy_files` handoff), `computer_destroy`, `computer_status`
 Pool: `computer_list` (instances, capabilities, pool usage, memory), `computer_reclaim` (`force_low_memory`)
-Perception: `computer_observe` (windows + UIA tree with refs `e1..eN` + screenshot; `annotate=true` for numbered boxes), `computer_screenshot`, `computer_list_windows`, `computer_inspect_ui`
-Semantic actions (prefer these): `computer_invoke` (by ref), `computer_set_value` (by ref)
+Perception: `computer_observe` (windows + UIA tree with generation-tagged refs `e1@N..eK@N` + screenshot; `annotate=true` for numbered boxes; non-annotated runs screenshot + UIA `CacheRequest` in parallel), `computer_screenshot`, `computer_list_windows`, `computer_inspect_ui`. Both `observe` and `screenshot` accept `image_format` (`"jpeg"` default in MCP, `"png"` optional), `image_quality` (10–100, default 75), `image_scale` (0.25–1.0, default 1.0).
+Semantic actions (prefer these): `computer_invoke` (by ref `eK@N`), `computer_set_value` (by ref `eK@N`). Both accept optional `ui_generation` and reject stale or bare refs fail-fast.
 Coordinate input: `computer_click`, `computer_double_click`, `computer_move`, `computer_drag`, `computer_scroll`, `computer_type`, `computer_key`
-Process/files: `computer_launch` (GUI app), `computer_exec` (shell command -> exitCode/stdout/stderr), `computer_upload_file`, `computer_download_file`
-Control: `computer_pause`, `computer_resume`, `computer_preview` (child_session only: live preview window; `interactive=true` = human Take Control, auto-pauses agent)
+Process/files: `computer_launch` (GUI app), `computer_exec` (shell command -> exitCode/stdout/stderr; optional `max_output_bytes`, default 2 MB/stream, returns `stdoutTruncated`/`stderrTruncated`), `computer_upload_file`, `computer_download_file`
+Control: `computer_pause`, `computer_resume`, `computer_preview` (child_session only: live preview window; `interactive=true` = quiesced human Take Control, acquires takeover lease and protects session from Reaper/`evict_idle`)
 
 ## 3. Workflows
 
 GUI (child_session):
 1. `computer_create {backend:"child_session", keep_session_alive:true}`
 2. `computer_launch {command:"notepad.exe"}`
-3. `computer_observe {annotate:true}` -> read refs.
-4. Act with `computer_invoke` / `computer_set_value` by ref; fall back to `computer_click` + `computer_type`/`computer_key` only if no ref works. Re-observe after each state change; refs are invalidated by UI changes.
-5. Move data with `computer_upload_file` / `computer_download_file` (ACL-scoped shared workspace; path traversal is rejected).
-6. `computer_destroy` when the task ends. Keep `keep_session_alive=true` across back-to-back tasks to get ~25 ms reconnects; destroy with `logoff:true` to free ~1.5 GB RAM.
+3. `computer_observe {annotate:true}` -> read generation-tagged refs (`e1@N..eK@N`).
+4. Act with `computer_invoke` / `computer_set_value` by `eK@N` ref; fall back to `computer_click` + `computer_type`/`computer_key` only if no ref works. Re-observe after each state change; stale or bare refs fail fast.
+5. Move data with `computer_upload_file` / `computer_download_file` (TOCTOU-safe, ACL-scoped shared workspace), or hand off files from a `sandbox` via `source_computer_id` + `copy_files` in `computer_create`.
+6. `computer_destroy` when the task ends. Keep `keep_session_alive=true` across back-to-back tasks to get ~9–27 ms reconnects; destroy with `logoff:true` to free ~1.5 GB RAM.
 
 Untrusted/CLI (sandbox):
 1. `computer_create {backend:"sandbox", computer_id:"job1", memory_limit_mb:256}`
@@ -58,11 +60,11 @@ Untrusted/CLI (sandbox):
 5. `computer_destroy` (always; removes the AppContainer profile and the directory).
 
 ## 4. Rules for agents
-- Always pass an explicit `backend`; do not rely on defaults for sandbox work.
+- Pass an explicit `backend` OR `backend="auto"` with structured hints (`untrusted`, `requires_gui`, `needs_preview`, `needs_full_gui`, `task_hint`); always pass `untrusted=true` or `backend="sandbox"` for untrusted workloads.
 - Use distinct `computer_id`s for parallel sandboxes. Only one `child_session` can exist.
 - Use `computer_list` before creating if unsure about pool state.
 - Treat `isError` results as final for that approach (e.g. runtime incompatibility); do not retry the same call.
 - Never request `allow_network`/`allow_loopback` unless the task requires it.
 - Always `computer_destroy` what you created.
 
-Env tuning (set in the MCP client config): `AGY_COMPUTER_BACKEND`, `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5).
+Env tuning (set in the MCP client config): `AGY_COMPUTER_BACKEND` (`child_session` | `sandbox` | `hidden_desktop` | `auto`), `AGY_COMPUTER_BIN_DIR`, `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_WARM_IDLE_TIMEOUT_SEC`, `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5), `AGY_MCP_PRETTY_JSON` (`1` for indented output; compact by default).

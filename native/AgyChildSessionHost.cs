@@ -6,16 +6,19 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-// Host-side controller for ChildSessionBackend (v2 — AV-Hardened + Live Preview Control Bar).
+// Host-side controller for ChildSessionBackend (v0.4.0 — AV-Hardened + Quiesced Take Control + Split Control Token).
 // Runs on Host WinSta0\Default:
 //   - Background mode (default): invisible click-through window (Opacity=0.01, WS_EX_NOACTIVATE|WS_EX_TRANSPARENT) — zero focus steal.
 //   - Preview mode: sleek top control bar with live status pill + Pause/Resume + Take Control/Return to AGY + Hide to Background.
-//   - Zero-SYSTEM launch: writes session_boot.json (no password!) and lets the non-SYSTEM AtLogOn agent auto-bind; password read via stdin pipe.
+//   - Quiesced Take Control: acquires an agent takeover lease and waits for active GUI inputs to drain BEFORE enabling human mouse/keyboard input.
+//   - Zero-SYSTEM launch: writes ACL-hardened session_boot.json (no password, no host control token!) and accepts nonce-bound agentReady port registration.
 class AgyPreviewForm : Form
 {
     public bool AllowActivate = false;
@@ -89,13 +92,28 @@ class RdpAxHost : AxHost
 
 class HostSharedState
 {
+    public readonly object TransitionLock = new object();
+    public readonly object BootLock = new object();
     public volatile bool PreviewVisible = false;
     public volatile bool Interactive = false;
     public volatile bool AgentPaused = false;
+    public volatile bool ManualPaused = false;
+    public volatile bool TransitionInProgress = false;
     public volatile bool StopRequested = false;
     public volatile bool LogoffOnExit = true;
+    public volatile bool AgentReady = false;
+    public volatile bool Reconnected = false;
+    public volatile int ChildSessionId = -1;
     public volatile int AgentPort = 0;
-    public volatile string Token = "";
+    public volatile string AgentToken = "";
+    public volatile string ControlToken = "";
+    public volatile string PendingBootNonce = "";
+    public volatile string AcceptedBootNonce = "";
+    public volatile int AcceptedAgentPort = 0;
+    public volatile string TakeoverLeaseId = "";
+    public volatile string LastUiError = "";
+    public long LastHumanActivityUtcTicks = 0;
+    public long TransitionSeq = 0;
 }
 
 class AgyChildSessionHost
@@ -110,6 +128,13 @@ class AgyChildSessionHost
     const uint SWP_FRAMECHANGED = 0x0020;
     const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
     const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
+    const int ERROR_SHARING_VIOLATION = 32;
+    const int MAX_RPC_LINE_CHARS = 1024 * 1024; // 1 MB cap for host control RPC
+    const int MAX_CONCURRENT_CONNS = 32;
+    const int AUTH_FIRST_FRAME_MS = 5000;
+    const int IDLE_KEEPALIVE_MS = 30000;
+    const int MAX_FRAME_DEADLINE_MS = 15000;
+    static int _activeControlConns = 0;
 
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSIsChildSessionsEnabled(out bool enabled);
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSEnableChildSessions(bool enable);
@@ -136,6 +161,50 @@ class AgyChildSessionHost
     {
         if (_tlsJson == null) _tlsJson = new JavaScriptSerializer();
         return _tlsJson;
+    }
+
+    static bool FixedTimeEquals(string a, string b)
+    {
+        if (a == null || b == null) return false;
+        int diff = a.Length ^ b.Length;
+        int len = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < len; i++) diff |= a[i] ^ b[i];
+        return diff == 0;
+    }
+
+    static string ReadBoundedLine(TcpClient client, StreamReader reader, int maxChars, int idleTimeoutMs, int frameDeadlineMs)
+    {
+        client.ReceiveTimeout = idleTimeoutMs;
+        int ch = reader.Read();
+        if (ch == -1) return null;
+        if (ch == '\n') return "";
+
+        var sw = Stopwatch.StartNew();
+        var sb = new StringBuilder(256);
+        int wireChars = 1;
+        if (wireChars > maxChars) throw new InvalidOperationException("Control RPC line exceeded max length.");
+        if (ch != '\r') sb.Append((char)ch);
+
+        try
+        {
+            while (true)
+            {
+                int remMs = frameDeadlineMs - (int)sw.ElapsedMilliseconds;
+                if (remMs <= 0) throw new TimeoutException("Control RPC frame exceeded deadline.");
+                client.ReceiveTimeout = remMs;
+                ch = reader.Read();
+                if (ch == -1) break;
+                if (ch == '\n') break;
+                wireChars++;
+                if (wireChars > maxChars) throw new InvalidOperationException("Control RPC line exceeded max length.");
+                if (ch != '\r') sb.Append((char)ch);
+            }
+        }
+        finally
+        {
+            try { client.ReceiveTimeout = idleTimeoutMs; } catch { }
+        }
+        return sb.ToString();
     }
 
     static int SetClearTextPassword(object ocx, string pass)
@@ -209,17 +278,35 @@ class AgyChildSessionHost
         RunHidden("schtasks.exe", "/Delete /F /TN " + taskName);
     }
 
-    static bool SendAgentCommand(int port, string token, string method)
+    static Dictionary<string, object> SendAgentRpc(
+        int port,
+        string token,
+        string method,
+        Dictionary<string, object> paramDict,
+        int timeoutMs,
+        out string errorMessage)
     {
+        errorMessage = null;
+        if (port <= 0 || string.IsNullOrEmpty(token))
+        {
+            errorMessage = "Agent endpoint is not ready yet (port=" + port + ").";
+            return null;
+        }
         try
         {
             using (var c = new TcpClient())
             {
                 var ar = c.BeginConnect(IPAddress.Loopback, port, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(1200)) return false;
+                int connectWait = Math.Min(1500, Math.Max(300, timeoutMs));
+                if (!ar.AsyncWaitHandle.WaitOne(connectWait))
+                {
+                    errorMessage = "Timed out connecting to agent on port " + port;
+                    return null;
+                }
                 c.EndConnect(ar);
-                c.ReceiveTimeout = 2000;
-                c.SendTimeout = 2000;
+                c.NoDelay = true;
+                c.ReceiveTimeout = Math.Max(500, timeoutMs);
+                c.SendTimeout = Math.Min(2000, Math.Max(500, timeoutMs));
                 using (var s = c.GetStream())
                 using (var w = new StreamWriter(s, new UTF8Encoding(false)) { AutoFlush = true })
                 using (var r = new StreamReader(s, Encoding.UTF8))
@@ -228,18 +315,69 @@ class AgyChildSessionHost
                     {
                         { "token", token },
                         { "method", method },
-                        { "params", new Dictionary<string, object>() }
+                        { "params", paramDict ?? new Dictionary<string, object>() }
                     };
                     w.WriteLine(GetJson().Serialize(req));
-                    string line = r.ReadLine();
-                    return !string.IsNullOrEmpty(line) && line.Contains("\"ok\":true");
+                    int respTimeout = Math.Max(500, timeoutMs);
+                    string line = ReadBoundedLine(c, r, MAX_RPC_LINE_CHARS, respTimeout, respTimeout);
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        errorMessage = "Empty response from agent for method '" + method + "'";
+                        return null;
+                    }
+                    var resp = GetJson().Deserialize<Dictionary<string, object>>(line);
+                    if (resp == null || !resp.ContainsKey("ok") || !Convert.ToBoolean(resp["ok"]))
+                    {
+                        errorMessage = resp != null && resp.ContainsKey("error")
+                            ? Convert.ToString(resp["error"])
+                            : "Agent rejected '" + method + "'";
+                        return null;
+                    }
+                    return resp.ContainsKey("result") && resp["result"] is Dictionary<string, object>
+                        ? (Dictionary<string, object>)resp["result"]
+                        : new Dictionary<string, object>();
                 }
             }
         }
-        catch { return false; }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            return null;
+        }
     }
 
-    static void WriteFileAtomic(string targetPath, string content)
+    static FileSecurity BuildBootFileSecurity(string agentUser)
+    {
+        var fs = new FileSecurity();
+        fs.SetAccessRuleProtection(true, false);
+        fs.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            FileSystemRights.FullControl, AccessControlType.Allow));
+        fs.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            FileSystemRights.FullControl, AccessControlType.Allow));
+        using (var id = WindowsIdentity.GetCurrent())
+        {
+            if (id != null && id.User != null)
+            {
+                fs.AddAccessRule(new FileSystemAccessRule(
+                    id.User, FileSystemRights.FullControl, AccessControlType.Allow));
+            }
+        }
+        if (!string.IsNullOrEmpty(agentUser))
+        {
+            try
+            {
+                string account = agentUser.Contains("\\") ? agentUser : (Environment.MachineName + "\\" + agentUser);
+                fs.AddAccessRule(new FileSystemAccessRule(
+                    account, FileSystemRights.Read, AccessControlType.Allow));
+            }
+            catch { }
+        }
+        return fs;
+    }
+
+    static void WriteFileAtomic(string targetPath, string content, FileSecurity explicitAcl = null)
     {
         string dir = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -247,15 +385,40 @@ class AgyChildSessionHost
         try
         {
             byte[] bytes = new UTF8Encoding(false).GetBytes(content);
-            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            if (explicitAcl != null)
             {
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(true);
+                using (var fs = new FileStream(
+                    tmp,
+                    FileMode.CreateNew,
+                    FileSystemRights.Read | FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.ReadPermissions,
+                    FileShare.None,
+                    4096,
+                    FileOptions.None,
+                    explicitAcl))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
             }
-            if (!MoveFileEx(tmp, targetPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            else
             {
-                throw new IOException("MoveFileEx failed for " + targetPath + " err=" + Marshal.GetLastWin32Error());
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
             }
+
+            int lastErr = 0;
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                if (MoveFileEx(tmp, targetPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    return;
+                lastErr = Marshal.GetLastWin32Error();
+                if (lastErr != ERROR_SHARING_VIOLATION) break;
+                Thread.Sleep(50);
+            }
+            throw new IOException("MoveFileEx failed for " + targetPath + " err=" + lastErr);
         }
         catch
         {
@@ -269,19 +432,30 @@ class AgyChildSessionHost
         WriteFileAtomic(stateFile, GetJson().Serialize(obj));
     }
 
-    static void WriteBootRendezvous(string bootFile, int agentPort, int controlPort, string token, string workspaceDir, string computerId)
+    static string WriteBootRendezvous(
+        string bootFile,
+        int agentPort,
+        int controlPort,
+        string agentToken,
+        string workspaceDir,
+        string computerId,
+        string agentUser)
     {
+        string nonce = Guid.NewGuid().ToString("N");
         var boot = new Dictionary<string, object>
         {
             { "computerId", computerId ?? "default" },
             { "agentPort", agentPort },
             { "controlPort", controlPort },
-            { "token", token },
-            { "nonce", Guid.NewGuid().ToString("N") },
+            { "token", agentToken },
+            { "nonce", nonce },
             { "workspaceDir", workspaceDir ?? "" },
             { "updatedAtUtc", DateTime.UtcNow.ToString("o") }
         };
-        WriteFileAtomic(bootFile, GetJson().Serialize(boot));
+        FileSecurity acl = null;
+        try { acl = BuildBootFileSecurity(agentUser); } catch { acl = null; }
+        WriteFileAtomic(bootFile, GetJson().Serialize(boot), acl);
+        return nonce;
     }
 
     static Button MakeBarButton(string text, Color backColor)
@@ -318,7 +492,10 @@ class AgyChildSessionHost
         int height = Convert.ToInt32(cfg["height"]);
         int agentPort = Convert.ToInt32(cfg["agentPort"]);
         int controlPort = Convert.ToInt32(cfg["controlPort"]);
-        string token = Convert.ToString(cfg["token"]);
+        string agentToken = Convert.ToString(cfg["token"]);
+        string controlToken = cfg.ContainsKey("controlToken") && cfg["controlToken"] != null && !string.IsNullOrEmpty(Convert.ToString(cfg["controlToken"]))
+            ? Convert.ToString(cfg["controlToken"])
+            : agentToken;
         string stateFile = Convert.ToString(cfg["stateFile"]);
         string binDir = Convert.ToString(cfg["binDir"]);
         string launchMode = cfg.ContainsKey("launchMode") ? Convert.ToString(cfg["launchMode"]) : "auto";
@@ -330,32 +507,30 @@ class AgyChildSessionHost
         var shared = new HostSharedState
         {
             AgentPort = agentPort,
-            Token = token,
-            LogoffOnExit = logoffOnExit
+            AgentToken = agentToken,
+            ControlToken = controlToken,
+            LogoffOnExit = logoffOnExit,
+            AgentReady = (launchMode != "auto" && agentPort > 0)
         };
 
         bool en;
         if (!WTSIsChildSessionsEnabled(out en) || !en) WTSEnableChildSessions(true);
 
-        // Bind control listener BEFORE writing bootFile / stateFile to eliminate controlPort TOCTOU races!
+        // Bind control listener exclusively BEFORE writing bootFile / stateFile to eliminate controlPort TOCTOU races.
         TcpListener ctrlListener;
         try
         {
-            ctrlListener = new TcpListener(IPAddress.Loopback, controlPort);
+            ctrlListener = new TcpListener(IPAddress.Loopback, controlPort > 0 ? controlPort : 0);
+            ctrlListener.Server.ExclusiveAddressUse = true;
             ctrlListener.Start();
         }
         catch (SocketException)
         {
             ctrlListener = new TcpListener(IPAddress.Loopback, 0);
+            ctrlListener.Server.ExclusiveAddressUse = true;
             ctrlListener.Start();
-            controlPort = ((IPEndPoint)ctrlListener.LocalEndpoint).Port;
         }
-
-        // In zero-SYSTEM auto mode, write rendezvous file (NO password!) BEFORE connecting RDP
-        if (launchMode == "auto" && !string.IsNullOrEmpty(bootFile))
-        {
-            WriteBootRendezvous(bootFile, shared.AgentPort, controlPort, shared.Token, workspaceDir, computerId);
-        }
+        controlPort = ((IPEndPoint)ctrlListener.LocalEndpoint).Port;
 
         // Check whether a warm disconnected session already exists for this user
         bool hadExistingSession = FindSessionIdForUser(user, false) != 0xFFFFFFFF;
@@ -372,7 +547,6 @@ class AgyChildSessionHost
             BackColor = Color.FromArgb(18, 22, 30)
         };
 
-        // Top floating control bar (hidden in background mode, docked top in preview mode)
         var toolbar = new Panel
         {
             Dock = DockStyle.Top,
@@ -446,14 +620,32 @@ class AgyChildSessionHost
         ext.set_Property("ConnectToChildSession", ref vTrue);
         ext.set_Property("IgnoreClientSideMouseInput", ref vTrue);
 
-        uint childSid = 0xFFFFFFFF;
-
         Action refreshBarUi = () =>
         {
-            if (shared.Interactive)
+            if (form.IsDisposed) return;
+            if (!string.IsNullOrEmpty(shared.LastUiError))
+            {
+                statusLabel.Text = "● " + shared.LastUiError;
+                statusLabel.ForeColor = Color.FromArgb(248, 113, 113);
+            }
+            else if (shared.Interactive)
             {
                 statusLabel.Text = "● 人工接管中 (Take Control)";
                 statusLabel.ForeColor = Color.FromArgb(96, 165, 250);
+            }
+            else if (shared.AgentPaused)
+            {
+                statusLabel.Text = "● AGY 已暂停";
+                statusLabel.ForeColor = Color.FromArgb(251, 191, 36);
+            }
+            else
+            {
+                statusLabel.Text = "● AGY 运行中 (只读观摩)";
+                statusLabel.ForeColor = Color.FromArgb(46, 204, 113);
+            }
+
+            if (shared.Interactive)
+            {
                 btnTakeControl.Text = "交回 AGY";
                 btnTakeControl.BackColor = Color.FromArgb(22, 163, 74);
                 btnPause.Text = "已暂停";
@@ -461,8 +653,6 @@ class AgyChildSessionHost
             }
             else if (shared.AgentPaused)
             {
-                statusLabel.Text = "● AGY 已暂停";
-                statusLabel.ForeColor = Color.FromArgb(251, 191, 36);
                 btnTakeControl.Text = "人工接管";
                 btnTakeControl.BackColor = Color.FromArgb(37, 99, 235);
                 btnPause.Text = "继续 AGY";
@@ -470,8 +660,6 @@ class AgyChildSessionHost
             }
             else
             {
-                statusLabel.Text = "● AGY 运行中 (只读观摩)";
-                statusLabel.ForeColor = Color.FromArgb(46, 204, 113);
                 btnTakeControl.Text = "人工接管";
                 btnTakeControl.BackColor = Color.FromArgb(37, 99, 235);
                 btnPause.Text = "暂停 AGY";
@@ -479,11 +667,11 @@ class AgyChildSessionHost
             }
         };
 
-        Action<bool, bool, int, int, bool> applyPreviewState = (vis, inter, pw, ph, syncAgent) =>
+        // STA-only fast UI/COM commit helper (zero blocking socket I/O on STA thread!)
+        Action<bool, bool, int, int> commitPreviewUiOnSta = (vis, inter, pw, ph) =>
         {
-            bool wasInteractive = shared.Interactive;
+            if (form.IsDisposed) return;
             shared.PreviewVisible = vis;
-            shared.Interactive = vis && inter;
             if (vis)
             {
                 form.PreviewMode = true;
@@ -496,37 +684,31 @@ class AgyChildSessionHost
                     form.Location = new Point(80, 60);
                 form.Opacity = 1.0;
                 form.TopMost = true;
-                // Read GWL_EXSTYLE AFTER FormBorderStyle/ShowInTaskbar have finished any RecreateHandle().
                 int ex = GetWindowLong(form.Handle, GWL_EXSTYLE);
                 SetWindowLong(form.Handle, GWL_EXSTYLE, ex & ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
                 SetWindowPos(form.Handle, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
-                if (shared.Interactive)
+                if (inter)
                 {
-                    if (syncAgent && !shared.AgentPaused)
-                    {
-                        if (SendAgentCommand(shared.AgentPort, shared.Token, "pause")) shared.AgentPaused = true;
-                    }
                     ext.set_Property("IgnoreClientSideMouseInput", ref vFalse);
+                    shared.Interactive = true;
+                    Interlocked.Exchange(ref shared.LastHumanActivityUtcTicks, DateTime.UtcNow.Ticks);
                     ax.Focus();
                 }
                 else
                 {
                     ext.set_Property("IgnoreClientSideMouseInput", ref vTrue);
-                    if (syncAgent && shared.AgentPaused)
-                    {
-                        if (SendAgentCommand(shared.AgentPort, shared.Token, "resume")) shared.AgentPaused = false;
-                    }
+                    if (shared.Interactive)
+                        Interlocked.Exchange(ref shared.LastHumanActivityUtcTicks, DateTime.UtcNow.Ticks);
+                    shared.Interactive = false;
                 }
                 refreshBarUi();
             }
             else
             {
-                // Returning to background always releases human Take Control cleanly
-                if (wasInteractive && syncAgent && shared.AgentPaused)
-                {
-                    if (SendAgentCommand(shared.AgentPort, shared.Token, "resume")) shared.AgentPaused = false;
-                }
+                ext.set_Property("IgnoreClientSideMouseInput", ref vTrue);
+                if (shared.Interactive)
+                    Interlocked.Exchange(ref shared.LastHumanActivityUtcTicks, DateTime.UtcNow.Ticks);
                 shared.Interactive = false;
                 form.PreviewMode = false;
                 form.AllowActivate = false;
@@ -537,39 +719,425 @@ class AgyChildSessionHost
                 form.Location = new Point(0, 0);
                 form.Size = new Size(width, height);
                 form.Opacity = 0.01;
-                // Read GWL_EXSTYLE AFTER FormBorderStyle/ShowInTaskbar have finished any RecreateHandle().
                 int ex = GetWindowLong(form.Handle, GWL_EXSTYLE);
                 SetWindowLong(form.Handle, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
                 SetWindowPos(form.Handle, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-                ext.set_Property("IgnoreClientSideMouseInput", ref vTrue);
+            }
+        };
+
+        // Worker-thread transition coordinator: guarantees pause+quiesce BEFORE opening human input,
+        // and blocks human input BEFORE resuming agent! Never runs blocking socket I/O on STA thread.
+        Action<bool, bool, int, int, bool, bool> runPreviewTransition = (vis, inter, pw, ph, syncAgent, throwOnError) =>
+        {
+            lock (shared.TransitionLock)
+            {
+                shared.TransitionInProgress = true;
+                long mySeq = Interlocked.Increment(ref shared.TransitionSeq);
+                try
+                {
+                    bool wantInteractive = vis && inter;
+                    bool wasInteractive = shared.Interactive;
+                    string prevLease = shared.TakeoverLeaseId;
+                    shared.LastUiError = "";
+
+                    if (wantInteractive)
+                    {
+                        if (sink.Disconnected || shared.StopRequested)
+                            throw new InvalidOperationException("Cannot enable Take Control: Child Session is disconnected.");
+                        if (!syncAgent)
+                            throw new InvalidOperationException("Interactive Take Control requires agent synchronization (syncAgent=true).");
+
+                        string leaseToUse = !string.IsNullOrEmpty(prevLease) ? prevLease : Guid.NewGuid().ToString("N");
+                        // Record pending lease BEFORE calling pause so any timeout/failure or subsequent hide tracks and releases it.
+                        shared.TakeoverLeaseId = leaseToUse;
+                        string err;
+                        var pauseRes = SendAgentRpc(
+                            shared.AgentPort,
+                            shared.AgentToken,
+                            "pause",
+                            new Dictionary<string, object>
+                            {
+                                { "waitForIdleMs", 3000 },
+                                { "takeoverLease", leaseToUse }
+                            },
+                            4500,
+                            out err);
+                        bool pausedOk = pauseRes != null && pauseRes.ContainsKey("paused") && Convert.ToBoolean(pauseRes["paused"]);
+                        bool quiescedOk = pauseRes != null && (!pauseRes.ContainsKey("inputQuiesced") || Convert.ToBoolean(pauseRes["inputQuiesced"]));
+                        if (!pausedOk || !quiescedOk)
+                        {
+                            string reason = !pausedOk
+                                ? ("Agent pause failed: " + (err ?? "unknown error"))
+                                : "Agent active GUI input did not quiesce before Take Control timeout.";
+                            // Release the pending lease on the agent while keeping preview strictly read-only.
+                            string relErr;
+                            var relRes = SendAgentRpc(
+                                shared.AgentPort,
+                                shared.AgentToken,
+                                "resume",
+                                new Dictionary<string, object> { { "releaseTakeoverLease", leaseToUse } },
+                                2000,
+                                out relErr);
+                            if (relRes != null)
+                            {
+                                shared.TakeoverLeaseId = "";
+                                shared.AgentPaused = relRes.ContainsKey("paused") && Convert.ToBoolean(relRes["paused"]);
+                            }
+                            shared.LastUiError = "接管失败: " + reason;
+                            // Still show read-only preview if requested, NEVER enable interactive!
+                            form.Invoke((Action)(() => commitPreviewUiOnSta(vis, false, pw, ph)));
+                            if (throwOnError) throw new InvalidOperationException(reason);
+                            return;
+                        }
+                        shared.AgentPaused = true;
+                        if (Interlocked.Read(ref shared.TransitionSeq) != mySeq || sink.Disconnected || shared.StopRequested)
+                        {
+                            string relErr;
+                            var relRes = SendAgentRpc(
+                                shared.AgentPort,
+                                shared.AgentToken,
+                                "resume",
+                                new Dictionary<string, object> { { "releaseTakeoverLease", leaseToUse } },
+                                2000,
+                                out relErr);
+                            if (relRes != null)
+                            {
+                                shared.TakeoverLeaseId = "";
+                                shared.AgentPaused = relRes.ContainsKey("paused") && Convert.ToBoolean(relRes["paused"]);
+                            }
+                            return;
+                        }
+                        form.Invoke((Action)(() => commitPreviewUiOnSta(true, true, pw, ph)));
+                    }
+                    else
+                    {
+                        // FIRST disable human mouse input on STA before releasing takeover lease / resuming agent!
+                        form.Invoke((Action)(() => commitPreviewUiOnSta(vis, false, pw, ph)));
+
+                        if (syncAgent && (wasInteractive || !string.IsNullOrEmpty(prevLease) || (vis && shared.AgentPaused && !shared.ManualPaused)))
+                        {
+                            var resumeParams = new Dictionary<string, object>();
+                            if (!string.IsNullOrEmpty(prevLease))
+                                resumeParams["releaseTakeoverLease"] = prevLease;
+                            string err;
+                            var resRes = SendAgentRpc(shared.AgentPort, shared.AgentToken, "resume", resumeParams, 2500, out err);
+                            if (resRes != null)
+                            {
+                                shared.TakeoverLeaseId = "";
+                                shared.AgentPaused = resRes.ContainsKey("paused") && Convert.ToBoolean(resRes["paused"]);
+                            }
+                            else
+                            {
+                                // Keep lease cleared locally only if release succeeded; surface status cleanly.
+                                shared.LastUiError = "恢复代理失败: " + (err ?? "unknown error");
+                            }
+                            if (vis) form.Invoke((Action)(() => refreshBarUi()));
+                        }
+                    }
+                }
+                finally
+                {
+                    shared.TransitionInProgress = false;
+                }
             }
         };
 
         btnPause.Click += (s, e) =>
         {
-            if (shared.AgentPaused)
+            ThreadPool.QueueUserWorkItem(_ =>
             {
-                if (SendAgentCommand(shared.AgentPort, shared.Token, "resume")) shared.AgentPaused = false;
-            }
-            else
-            {
-                if (SendAgentCommand(shared.AgentPort, shared.Token, "pause")) shared.AgentPaused = true;
-            }
-            refreshBarUi();
+                lock (shared.TransitionLock)
+                {
+                    if (shared.Interactive) return;
+                    shared.LastUiError = "";
+                    string err;
+                    if (shared.AgentPaused)
+                    {
+                        var r = SendAgentRpc(shared.AgentPort, shared.AgentToken, "resume", new Dictionary<string, object>(), 2500, out err);
+                        if (r != null)
+                        {
+                            shared.ManualPaused = false;
+                            shared.AgentPaused = r.ContainsKey("paused") && Convert.ToBoolean(r["paused"]);
+                        }
+                        else shared.LastUiError = "继续失败: " + (err ?? "error");
+                    }
+                    else
+                    {
+                        var r = SendAgentRpc(shared.AgentPort, shared.AgentToken, "pause", new Dictionary<string, object> { { "waitForIdleMs", 3000 } }, 4500, out err);
+                        if (r != null && r.ContainsKey("paused") && Convert.ToBoolean(r["paused"]))
+                        {
+                            shared.ManualPaused = true;
+                            shared.AgentPaused = true;
+                        }
+                        else shared.LastUiError = "暂停失败: " + (err ?? "error");
+                    }
+                    try { form.BeginInvoke((Action)(() => refreshBarUi())); } catch { }
+                }
+            });
         };
 
         btnTakeControl.Click += (s, e) =>
         {
             bool nextInter = !shared.Interactive;
-            applyPreviewState(true, nextInter, form.Width, Math.Max(300, form.Height - toolbar.Height), true);
+            int pw = form.Width;
+            int ph = Math.Max(300, form.Height - toolbar.Height);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { runPreviewTransition(true, nextInter, pw, ph, true, false); } catch { }
+            });
         };
 
-        btnHide.Click += (s, e) => applyPreviewState(false, false, form.Width, form.Height, true);
-        form.HideRequested += () => applyPreviewState(false, false, form.Width, form.Height, true);
+        Action triggerHide = () =>
+        {
+            int pw = form.Width;
+            int ph = form.Height;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { runPreviewTransition(false, false, pw, ph, true, false); } catch { }
+            });
+        };
+        btnHide.Click += (s, e) => triggerHide();
+        form.HideRequested += () => triggerHide();
+
+        // Start control listener thread BEFORE writing bootFile so agentReady registrations are accepted immediately!
+        Action<TcpClient> handleControlClient = (c) =>
+        {
+            try
+            {
+                using (c)
+                {
+                    c.NoDelay = true;
+                    c.ReceiveTimeout = AUTH_FIRST_FRAME_MS;
+                    c.SendTimeout = 10000;
+                    using (var s = c.GetStream())
+                    using (var r = new StreamReader(s, Encoding.UTF8))
+                    using (var w = new StreamWriter(s, new UTF8Encoding(false)) { AutoFlush = true })
+                    {
+                        var json = GetJson();
+                        bool authenticated = false;
+                        string line;
+                        while (!shared.StopRequested && (line = ReadBoundedLine(c, r, MAX_RPC_LINE_CHARS, authenticated ? IDLE_KEEPALIVE_MS : AUTH_FIRST_FRAME_MS, MAX_FRAME_DEADLINE_MS)) != null)
+                        {
+                            if (string.IsNullOrWhiteSpace(line)) continue;
+                            var resp = new Dictionary<string, object>();
+                            bool closeAfterReply = false;
+                            try
+                            {
+                                var req = json.Deserialize<Dictionary<string, object>>(line);
+                                if (req == null) throw new ArgumentException("Empty JSON object.");
+                                string reqTok = req.ContainsKey("token") ? Convert.ToString(req["token"]) : "";
+                                string m = req.ContainsKey("method") ? Convert.ToString(req["method"]) : "";
+                                var p = req.ContainsKey("params") && req["params"] is Dictionary<string, object>
+                                    ? (Dictionary<string, object>)req["params"]
+                                    : new Dictionary<string, object>();
+
+                                if (m == "agentReady")
+                                {
+                                    // Least-privilege registration endpoint: accepts ONLY agentToken + exact pending nonce,
+                                    // and atomically pins the first accepted port (allowing only identical retries).
+                                    if (!FixedTimeEquals(reqTok, shared.AgentToken))
+                                        throw new UnauthorizedAccessException("bad agent token");
+                                    string nonce = p.ContainsKey("nonce") ? Convert.ToString(p["nonce"]) : "";
+                                    int reportedPort = p.ContainsKey("agentPort") ? Convert.ToInt32(p["agentPort"]) : 0;
+                                    if (reportedPort <= 0 || reportedPort > 65535)
+                                        throw new ArgumentOutOfRangeException("agentPort");
+                                    if (string.IsNullOrEmpty(nonce))
+                                        throw new UnauthorizedAccessException("stale or invalid boot nonce");
+                                    lock (shared.BootLock)
+                                    {
+                                        if (!string.IsNullOrEmpty(shared.PendingBootNonce) && FixedTimeEquals(nonce, shared.PendingBootNonce))
+                                        {
+                                            shared.AcceptedBootNonce = nonce;
+                                            shared.AcceptedAgentPort = reportedPort;
+                                            shared.PendingBootNonce = "";
+                                            shared.AgentPort = reportedPort;
+                                            shared.AgentReady = true;
+                                        }
+                                        else if (!string.IsNullOrEmpty(shared.AcceptedBootNonce) && FixedTimeEquals(nonce, shared.AcceptedBootNonce))
+                                        {
+                                            if (reportedPort != shared.AcceptedAgentPort)
+                                                throw new UnauthorizedAccessException("boot nonce already bound to a different agentPort");
+                                        }
+                                        else
+                                        {
+                                            throw new UnauthorizedAccessException("stale or invalid boot nonce");
+                                        }
+                                    }
+                                    authenticated = true;
+                                    resp["ok"] = true;
+                                    resp["result"] = new Dictionary<string, object>
+                                    {
+                                        { "agentPort", reportedPort },
+                                        { "accepted", true }
+                                    };
+                                    closeAfterReply = true;
+                                }
+                                else
+                                {
+                                    // All host control commands require the host-only ControlToken!
+                                    if (!FixedTimeEquals(reqTok, shared.ControlToken))
+                                    {
+                                        closeAfterReply = !authenticated;
+                                        throw new UnauthorizedAccessException("bad control token");
+                                    }
+                                    authenticated = true;
+
+                                    if (m == "status")
+                                    {
+                                        long ticks = Interlocked.Read(ref shared.LastHumanActivityUtcTicks);
+                                        double humanAgeSec = ticks > 0
+                                            ? Math.Round(Math.Max(0.0, (DateTime.UtcNow - new DateTime(ticks, DateTimeKind.Utc)).TotalSeconds), 3)
+                                            : -1.0;
+                                        resp["ok"] = true;
+                                        resp["result"] = new Dictionary<string, object>
+                                        {
+                                            { "sessionId", shared.ChildSessionId },
+                                            { "connected", !sink.Disconnected },
+                                            { "reconnected", shared.Reconnected },
+                                            { "previewVisible", shared.PreviewVisible },
+                                            { "interactive", shared.Interactive },
+                                            { "agentPaused", shared.AgentPaused },
+                                            { "manualPaused", shared.ManualPaused },
+                                            { "transitionInProgress", shared.TransitionInProgress },
+                                            { "agentPort", shared.AgentPort },
+                                            { "agentReady", shared.AgentReady },
+                                            { "lastHumanActivityAgeSec", humanAgeSec }
+                                        };
+                                    }
+                                    else if (m == "preview")
+                                    {
+                                        bool vis = p.ContainsKey("visible") && Convert.ToBoolean(p["visible"]);
+                                        bool inter = p.ContainsKey("interactive") && Convert.ToBoolean(p["interactive"]);
+                                        int pw = p.ContainsKey("width") ? Convert.ToInt32(p["width"]) : 960;
+                                        int ph = p.ContainsKey("height") ? Convert.ToInt32(p["height"]) : 600;
+                                        bool syncAgent = !p.ContainsKey("syncAgent") || Convert.ToBoolean(p["syncAgent"]);
+                                        runPreviewTransition(vis, inter, pw, ph, syncAgent, true);
+                                        resp["ok"] = true;
+                                        resp["result"] = new Dictionary<string, object>
+                                        {
+                                            { "previewVisible", shared.PreviewVisible },
+                                            { "interactive", shared.Interactive },
+                                            { "agentPaused", shared.AgentPaused },
+                                            { "manualPaused", shared.ManualPaused }
+                                        };
+                                    }
+                                    else if (m == "updateAgent")
+                                    {
+                                        int newPort = p.ContainsKey("agentPort") ? Convert.ToInt32(p["agentPort"]) : 0;
+                                        string newTok = p.ContainsKey("token") ? Convert.ToString(p["token"]) : shared.AgentToken;
+                                        string newWs = p.ContainsKey("workspaceDir") ? Convert.ToString(p["workspaceDir"]) : workspaceDir;
+                                        lock (shared.BootLock)
+                                        {
+                                            shared.AgentPort = newPort;
+                                            shared.AgentToken = newTok;
+                                            shared.AgentReady = false;
+                                            shared.AcceptedBootNonce = "";
+                                            shared.AcceptedAgentPort = 0;
+                                            workspaceDir = newWs;
+                                            if (launchMode == "auto" && !string.IsNullOrEmpty(bootFile))
+                                                shared.PendingBootNonce = WriteBootRendezvous(bootFile, newPort, controlPort, newTok, workspaceDir, computerId, user);
+                                        }
+                                        resp["ok"] = true;
+                                        resp["result"] = new Dictionary<string, object> { { "agentPort", newPort } };
+                                    }
+                                    else if (m == "stop")
+                                    {
+                                        bool ifNotTakeover = p.ContainsKey("ifNotTakeover") && Convert.ToBoolean(p["ifNotTakeover"]);
+                                        bool aborted = false;
+                                        string abortReason = "";
+                                        lock (shared.TransitionLock)
+                                        {
+                                            if (ifNotTakeover && (shared.Interactive || !string.IsNullOrEmpty(shared.TakeoverLeaseId) || (shared.PreviewVisible && shared.AgentPaused)))
+                                            {
+                                                aborted = true;
+                                                abortReason = (shared.Interactive || !string.IsNullOrEmpty(shared.TakeoverLeaseId))
+                                                    ? "human_take_control"
+                                                    : "preview_paused";
+                                            }
+                                            else
+                                            {
+                                                if (p.ContainsKey("logoff")) shared.LogoffOnExit = Convert.ToBoolean(p["logoff"]);
+                                                shared.StopRequested = true;
+                                            }
+                                        }
+                                        resp["ok"] = true;
+                                        if (aborted)
+                                        {
+                                            resp["result"] = new Dictionary<string, object>
+                                            {
+                                                { "stopping", false },
+                                                { "aborted", true },
+                                                { "reason", abortReason }
+                                            };
+                                        }
+                                        else
+                                        {
+                                            resp["result"] = new Dictionary<string, object> { { "stopping", true }, { "logoff", shared.LogoffOnExit } };
+                                            w.WriteLine(json.Serialize(resp));
+                                            break;
+                                        }
+                                    }
+                                    else throw new NotSupportedException("Unknown control method: " + m);
+                                }
+                            }
+                            catch (Exception ex) { resp["ok"] = false; resp["error"] = ex.Message; }
+                            w.WriteLine(json.Serialize(resp));
+                            if (closeAfterReply) break;
+                        }
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+            catch (TimeoutException) { }
+            catch { }
+            finally
+            {
+                Interlocked.Decrement(ref _activeControlConns);
+            }
+        };
+
+        var ctrlThread = new Thread(() =>
+        {
+            while (!shared.StopRequested)
+            {
+                TcpClient c;
+                try { c = ctrlListener.AcceptTcpClient(); }
+                catch (SocketException) { if (shared.StopRequested) break; continue; }
+                catch (ObjectDisposedException) { break; }
+                if (Interlocked.Increment(ref _activeControlConns) > MAX_CONCURRENT_CONNS)
+                {
+                    Interlocked.Decrement(ref _activeControlConns);
+                    try { c.Close(); } catch { }
+                    continue;
+                }
+                if (!ThreadPool.QueueUserWorkItem(_ => handleControlClient(c)))
+                {
+                    Interlocked.Decrement(ref _activeControlConns);
+                    try { c.Close(); } catch { }
+                }
+            }
+            try { ctrlListener.Stop(); } catch { }
+        });
+        ctrlThread.IsBackground = true;
+        ctrlThread.Start();
+
+        // In zero-SYSTEM auto mode, write ACL-protected rendezvous file (NO password, NO host control token!) BEFORE connecting RDP
+        if (launchMode == "auto" && !string.IsNullOrEmpty(bootFile))
+        {
+            lock (shared.BootLock)
+            {
+                shared.AcceptedBootNonce = "";
+                shared.AcceptedAgentPort = 0;
+                shared.PendingBootNonce = WriteBootRendezvous(bootFile, shared.AgentPort, controlPort, shared.AgentToken, workspaceDir, computerId, user);
+            }
+        }
 
         rdp.Connect();
 
         // Wait up to 45s for either LoginComplete (fresh login) OR Connected + Active session (fast warm reconnect!)
+        uint childSid = 0xFFFFFFFF;
         var sw = Stopwatch.StartNew();
         bool reconnected = false;
         while (sw.ElapsedMilliseconds < 45000 && !sink.Disconnected)
@@ -590,6 +1158,7 @@ class AgyChildSessionHost
 
         if (childSid == 0xFFFFFFFF)
         {
+            shared.StopRequested = true;
             try { ctrlListener.Stop(); } catch { }
             WriteState(stateFile, new Dictionary<string, object>
             {
@@ -599,115 +1168,17 @@ class AgyChildSessionHost
             Environment.Exit(1);
         }
 
+        shared.ChildSessionId = (int)childSid;
+        shared.Reconnected = reconnected;
+
         string launchInfo = "auto_atlogon_zero_system";
         if (launchMode == "legacy")
         {
             string launchLog = stateFile + ".launcher.log";
             Thread.Sleep(2500);
-            SpawnAgentLegacy(childSid, binDir, shared.AgentPort, shared.Token, launchLog);
+            SpawnAgentLegacy(childSid, binDir, shared.AgentPort, shared.AgentToken, launchLog);
             launchInfo = File.Exists(launchLog) ? File.ReadAllText(launchLog) : "no launcher log";
         }
-
-        var ctrlThread = new Thread(() =>
-        {
-            var json = GetJson();
-            while (!shared.StopRequested)
-            {
-                TcpClient c;
-                try { c = ctrlListener.AcceptTcpClient(); }
-                catch (SocketException) { if (shared.StopRequested) break; continue; }
-                catch (ObjectDisposedException) { break; }
-
-                try
-                {
-                    using (c)
-                    {
-                        c.NoDelay = true;
-                        c.ReceiveTimeout = 10000;
-                        c.SendTimeout = 10000;
-                        using (var s = c.GetStream())
-                        using (var r = new StreamReader(s, Encoding.UTF8))
-                        using (var w = new StreamWriter(s, new UTF8Encoding(false)) { AutoFlush = true })
-                        {
-                            string line = r.ReadLine();
-                            if (string.IsNullOrWhiteSpace(line)) continue;
-                            var resp = new Dictionary<string, object>();
-                            try
-                            {
-                                var req = json.Deserialize<Dictionary<string, object>>(line);
-                                if (req == null || Convert.ToString(req["token"]) != shared.Token)
-                                    throw new UnauthorizedAccessException("bad token");
-                                string m = Convert.ToString(req["method"]);
-                                var p = req.ContainsKey("params") && req["params"] is Dictionary<string, object>
-                                    ? (Dictionary<string, object>)req["params"]
-                                    : new Dictionary<string, object>();
-                                if (m == "status")
-                                {
-                                    resp["ok"] = true;
-                                    resp["result"] = new Dictionary<string, object>
-                                    {
-                                        { "sessionId", (int)childSid },
-                                        { "connected", !sink.Disconnected },
-                                        { "reconnected", reconnected },
-                                        { "previewVisible", shared.PreviewVisible },
-                                        { "interactive", shared.Interactive },
-                                        { "agentPaused", shared.AgentPaused }
-                                    };
-                                }
-                                else if (m == "preview")
-                                {
-                                    bool vis = p.ContainsKey("visible") && Convert.ToBoolean(p["visible"]);
-                                    bool inter = p.ContainsKey("interactive") && Convert.ToBoolean(p["interactive"]);
-                                    int pw = p.ContainsKey("width") ? Convert.ToInt32(p["width"]) : 960;
-                                    int ph = p.ContainsKey("height") ? Convert.ToInt32(p["height"]) : 600;
-                                    bool syncAgent = !p.ContainsKey("syncAgent") || Convert.ToBoolean(p["syncAgent"]);
-                                    form.Invoke((Action)(() => applyPreviewState(vis, inter, pw, ph, syncAgent)));
-                                    resp["ok"] = true;
-                                    resp["result"] = new Dictionary<string, object>
-                                    {
-                                        { "previewVisible", shared.PreviewVisible },
-                                        { "interactive", shared.Interactive },
-                                        { "agentPaused", shared.AgentPaused }
-                                    };
-                                }
-                                else if (m == "updateAgent")
-                                {
-                                    int newPort = p.ContainsKey("agentPort") ? Convert.ToInt32(p["agentPort"]) : shared.AgentPort;
-                                    string newTok = p.ContainsKey("token") ? Convert.ToString(p["token"]) : shared.Token;
-                                    string newWs = p.ContainsKey("workspaceDir") ? Convert.ToString(p["workspaceDir"]) : workspaceDir;
-                                    shared.AgentPort = newPort;
-                                    shared.Token = newTok;
-                                    workspaceDir = newWs;
-                                    if (launchMode == "auto" && !string.IsNullOrEmpty(bootFile))
-                                        WriteBootRendezvous(bootFile, newPort, controlPort, newTok, workspaceDir, computerId);
-                                    resp["ok"] = true;
-                                    resp["result"] = new Dictionary<string, object> { { "agentPort", newPort } };
-                                }
-                                else if (m == "stop")
-                                {
-                                    if (p.ContainsKey("logoff")) shared.LogoffOnExit = Convert.ToBoolean(p["logoff"]);
-                                    resp["ok"] = true;
-                                    resp["result"] = new Dictionary<string, object> { { "stopping", true }, { "logoff", shared.LogoffOnExit } };
-                                    // Flush ACK before signaling STA exit so caller reliably receives the reply.
-                                    w.WriteLine(json.Serialize(resp));
-                                    shared.StopRequested = true;
-                                    continue;
-                                }
-                                else throw new NotSupportedException("Unknown control method: " + m);
-                            }
-                            catch (Exception ex) { resp["ok"] = false; resp["error"] = ex.Message; }
-                            w.WriteLine(json.Serialize(resp));
-                        }
-                    }
-                }
-                catch (IOException) { }
-                catch (SocketException) { }
-                catch (ObjectDisposedException) { }
-            }
-            try { ctrlListener.Stop(); } catch { }
-        });
-        ctrlThread.IsBackground = true;
-        ctrlThread.Start();
 
         WriteState(stateFile, new Dictionary<string, object>
         {
@@ -715,6 +1186,7 @@ class AgyChildSessionHost
             { "sessionId", (int)childSid },
             { "hostPid", Process.GetCurrentProcess().Id },
             { "agentPort", shared.AgentPort },
+            { "agentReady", shared.AgentReady },
             { "controlPort", controlPort },
             { "launchMode", launchMode },
             { "reconnected", reconnected },
@@ -728,7 +1200,6 @@ class AgyChildSessionHost
         }
 
         shared.StopRequested = true;
-        // Hard 5s teardown watchdog: never let rdp.Disconnect(), WTSLogoffSession, or AxHost form.Close() wedge exit.
         var exitWatchdog = new Thread(() =>
         {
             Thread.Sleep(5000);

@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![MCP Server](https://img.shields.io/badge/MCP-Server-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
-![Release](https://img.shields.io/badge/release-v0.3.0-blue)
+![Release](https://img.shields.io/badge/release-v0.4.0-blue)
 
 </div>
 
@@ -26,11 +26,11 @@
 | 不可信代码 | 以你的用户权限运行 | AppContainer + JobObject：默认无网络、内存/进程硬限额、独占工作区 |
 | 部署 | 需要 Hypervisor、镜像、授权 | 用系统自带 `csc.exe` 从源码编译约 5 个小型辅助程序 |
 
-两层隔离，按任务选择（`computer_create` 的 `backend` 参数）：
+隔离层支持显式指定，或通过 `computer_create` 的 `backend="auto"` 自动路由（`task_hint`、`requires_gui`、`untrusted`、`needs_preview`、`needs_full_gui`；`untrusted=true` 绝不会回退到 `hidden_desktop`）：
 
-- **`child_session`** —— 为专用最小权限用户开启完整的第二个 Windows 会话：真实 `SendInput`、UI Automation、菜单、拖拽、GPU/Chromium、实时预览、人工“接管”。
+- **`child_session`** —— 为专用最小权限用户开启完整的第二个 Windows 会话：真实 `SendInput`、UI Automation、菜单、拖拽、GPU/Chromium、实时预览、静默让渡式人工“接管”。
 - **`sandbox`** —— 无头 AppContainer + JobObject，用于不可信 CLI/脚本/压缩包。无需重启、不占用 Child Session、可多实例并行。
-- `hidden_desktop` —— 瞬时 `CreateDesktopW` 桌面，用于廉价 GUI 探测（仅 PostMessage/UIA）。
+- **`hidden_desktop`** —— 瞬时 `CreateDesktopW` 桌面，用于廉价 GUI 探测（仅 PostMessage/UIA）。
 
 ## 架构
 
@@ -57,10 +57,12 @@ flowchart TD
 
 | 项目 | 结果 | 来源 |
 | :--- | :--- | :--- |
-| Child Session 热重连 | **9–27 ms**（最新一轮 23 ms），状态与已开应用完整保留（Phase 0 基线 49 ms） | M1 / M2 报告 |
-| Child Session 冷启 | 复用 Profile 15.7–17.8 s（全新 Profile 43.5 s） | Phase 0 / M1 / M2 |
-| `ping` RTT | P50 **2.46 ms**（基线 31.4 ms，-92%） | M1 §2.4 |
-| `screenshot(base64=False)` | P50 26.9–42.7 ms（基线 62.4 ms） | M1 §2.4 |
+| Child Session 热重连 | **9–27 ms**（v0.4.0 最新实测 24 ms），状态与已开应用完整保留（Phase 0 基线 49 ms） | M1 / M2 / v0.4.0 |
+| Child Session 冷启 | 复用 Profile 15.7–18.9 s（全新 Profile 43.5 s） | Phase 0 / M1 / M2 / v0.4.0 |
+| `ping` RTT（持久 TCP 连接池） | Child Session P50 **0.09–0.12 ms**（P95 0.16–0.18 ms；v0.3.0: 2.46 ms，Phase 0: 31.4 ms）；`hidden_desktop` P50 **0.09 ms**（P95 0.17 ms） | v0.4.0 |
+| `inspectUI`（27 个元素，`CacheRequest`） | P50 **5.6–12.0 ms** | v0.4.0 |
+| `screenshot`（Child Session 1280×800 base64） | PNG P50 **63.8 ms**（556 KB b64）→ **JPEG Q75 P50 31.6 ms**（95 KB b64，体积 -83%，提速 2×）；`scale=0.75` JPEG Q75 **59 KB b64**（-89%） | v0.4.0 |
+| `observe`（Child Session 窗口 + UIA + base64） | PNG P50 **64.0 ms** → **JPEG Q75 P50 30.7 ms**（提速 2.1×）；`hidden_desktop` P50 **45.3 ms** | v0.4.0 |
 | Child Session 内存 | 存活期约 1.53–1.64 GB 私有提交 + ~287 MB VRAM | Phase 0 §2.1 |
 | 低内存自动回收 | 命中 1536 MB 阈值，7.0 s 登出；可用内存 **1353.5 → 2598.1 MB**（+1.22 GB） | M1 §2.3 |
 | 沙盒 创建 / exec / 销毁 | **203 ms** / 55 ms / 213 ms（AppContainer Profile 20 ms） | M2 §2.2 |
@@ -79,12 +81,13 @@ flowchart TD
 git clone https://github.com/HLenu/hybrid-computer-use.git
 cd hybrid-computer-use
 .\native\build.ps1        # 1. 用 Windows 自带的 .NET Framework csc.exe 从源码编译 bin\*.exe
-pip install -e .          # 2. 必须使用可编辑安装
+pip install .             # 2. 标准安装（也支持 `pip install --user .`，或开发用 `pip install -e .`）
 ```
 
 - **为什么本地编译？** 辅助程序是体积很小的无签名 .NET 可执行文件，直接分发会触发 SmartScreen / 杀软误报，也要求你信任不透明的二进制。仓库只发布源码：几秒即可编译，并可审计 `native\*.cs`。
-- **为什么必须 `pip install -e .`？** Python 包按仓库相对路径（`<repo>\bin`）查找原生程序；非可编辑安装会把包复制走，导致找不到 `bin\`。
+- **打包与路径解析：** `pip install .`（含 `--user`）会将 `bin\*.exe` 安装到 `share/agy_computer/bin`，并通过分发元数据（`resolve_bin_dir()`）定位，因此脱离仓库根目录也可运行 `agy-computer-mcp`（与 `pip install -e .` 相同）。可选环境变量覆盖：`AGY_COMPUTER_BIN_DIR`。
 - 第 3 步：在 MCP 客户端中注册（见下）。`sandbox` 立即可用；使用 `child_session` 需在**管理员** PowerShell 中**一次性**执行 `.\scripts\setup_agent_env.ps1`（创建标准非管理员用户 `AgyDesktopAgent`，可用 `.\scripts\cleanup_agent_env.ps1` 完整回滚）。
+- **从 v0.3.0 升级到 v0.4.0：** 请在管理员 PowerShell 中重新运行一次 `.\scripts\setup_agent_env.ps1`，使 `sessions\` 与 `sandbox\` 对 `AgyDesktopAgent` 完成 ACL 封闭隔离（v0.4.0 会在持久化 `controlToken` 前强制校验此项）。
 
 ## 接入客户端
 
@@ -114,7 +117,7 @@ command = "agy-computer-mcp"
 
 **Agent Skill** —— 将 [`SKILL.md`](SKILL.md) 复制到 Agent 的 skills 目录（如 `<skills-dir>/hybrid-computer-use/SKILL.md`），Agent 即可据此选择后端并正确调用全部工具。
 
-调优环境变量：`AGY_IDLE_TIMEOUT_SEC`（300）、`AGY_LOW_MEMORY_MB`（1536）、`AGY_LOW_MEMORY_IDLE_SEC`（15）、`AGY_MIN_SESSION_AGE_SEC`（15）、`AGY_LOGOFF_TIMEOUT_SEC`（20）、`AGY_REAPER_INTERVAL_SEC`（5）。
+调优环境变量：`AGY_COMPUTER_BACKEND`（`child_session` | `sandbox` | `hidden_desktop` | `auto`）、`AGY_COMPUTER_BIN_DIR`、`AGY_IDLE_TIMEOUT_SEC`（300）、`AGY_WARM_IDLE_TIMEOUT_SEC`、`AGY_LOW_MEMORY_MB`（1536）、`AGY_LOW_MEMORY_IDLE_SEC`（15）、`AGY_MIN_SESSION_AGE_SEC`（15）、`AGY_LOGOFF_TIMEOUT_SEC`（20）、`AGY_REAPER_INTERVAL_SEC`（5）、`AGY_MCP_PRETTY_JSON`（设为 `1` 输出缩进 JSON；默认紧凑输出）。
 
 ## 25 个工具速查
 
@@ -130,11 +133,20 @@ command = "agy-computer-mcp"
 | 进程与文件 | `computer_launch`、`computer_exec`、`computer_upload_file`、`computer_download_file` |
 | 控制 | `computer_pause`、`computer_resume`、`computer_preview` |
 
-`sandbox` 支持 `exec`、上传/下载、状态、暂停/恢复与池工具；所有 GUI 工具会快速报错。详见 [`SKILL.md`](SKILL.md)。
+`sandbox` 支持 `exec`、上传/下载、状态、暂停/恢复与池工具；所有 GUI 工具会快速报错。v0.4.0 核心能力：
 
-## 安全模型
+- **自动路由与工作区交接：** `computer_create` 支持 `backend="auto"`（`task_hint`、`requires_gui`、`untrusted`、`needs_preview`、`needs_full_gui`），并支持 `source_computer_id` + `copy_files` 在支持传输的后端之间（`sandbox` ↔ `child_session`）安全传递已校验的常规文件。
+- **高速感知与带代数标记的引用：** `computer_observe` 与 `computer_screenshot` 支持 `image_format`（MCP 默认 `"jpeg"`，可选 `"png"`）、`image_quality`（10–100，默认 75）与 `image_scale`（0.25–1.0，默认 1.0）；非标注模式 `computer_observe` 并行执行截图与 `CacheRequest` 批量预取 UIA 树。`computer_observe` / `computer_inspect_ui` 返回带 `uiGeneration` 标记的 `e1@N..eK@N` 引用；`computer_invoke` / `computer_set_value` 支持可选 `ui_generation` 并对过期或无代数标记的引用快速失败。
+- **有界 `computer_exec`：** 支持 `max_output_bytes`（每流默认 2 MB；返回 `stdoutTruncated`/`stderrTruncated`）；原生 GUI Agent 通过 `CreateProcessW(CREATE_SUSPENDED)` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `JobObject(KILL_ON_JOB_CLOSE)` 隔离进程树。
+
+详见 [`SKILL.md`](SKILL.md)。
+
+## 安全与并发模型
 
 - 运行期无需 SYSTEM、无需创建计划任务、无需管理员权限；Agent 用户为标准用户，绝不加入 `Administrators`；凭据由 DPAPI 保护。
+- **RPC 与 ACL 加固：** 零 TOCTOU 的 `:0` 端口 `agentReady` 握手（Nonce 绑定）、`ControlToken`（仅宿主机）与 `AgentToken`（会话级）分离及常量时间比对、有界 RPC 帧与连接数上限。`setup_agent_env.ps1` 将 `sessions\` 与 `sandbox\` 封闭为仅 SYSTEM/Admins/宿主机可见，`SharedRoot` 对 `AgyDesktopAgent` 仅授予非继承 RX 权限，仅 `workspace\` 授予 Modify。
+- **静默让渡式人工接管与回收保护：** 宿主机先获取接管租约并等待活跃 GUI 输入（含可中止拖拽）静默后再开启交互；Reaper 与 `evict_idle` 保护 `human_take_control`、`preview_paused`、`active_input` 与 `active_background_exec`。
+- **TOCTOU 安全传输与 MCP 并发：** 工作区文件传输针对工作区根目录 junction/重解析点锚定校验、上传时锁定目录句柄并检测硬链接。MCP Server 强制二进制 UTF-8 stdio、控制/工作双线程池、带代数绑定的单 `computer_id` FIFO 队列及 JSON-RPC 2.0 `notifications/cancelled`。
 - 沙盒：每实例独立 AppContainer SID、保护型 DACL（无继承 ACE）、放行前校验进程 Token、JobObject 内存/进程限额、净化环境变量、TOCTOU 安全的文件传输、崩溃孤儿回收。
 - 杀软（360 / 火绒 / Defender）说明与威胁表：[`SECURITY_AND_AV_MITIGATION.md`](SECURITY_AND_AV_MITIGATION.md)；设计细节：[`ARCHITECTURE.md`](ARCHITECTURE.md)。
 
@@ -142,9 +154,8 @@ command = "agy-computer-mcp"
 
 - 同一时刻只能有 **1 个**活跃 Child Session，存活期约占 1.5 GB 内存。
 - `sandbox` 为无头模式、与宿主机共享内核（非虚拟机），且无法运行 **.NET Framework 4.x** 程序（返回 `runtimeIncompatible`，状态码 `0x8007045A`）。
-- 后端需手动选择（由 `SKILL.md` 指引）。
-- **M3（计划）**：轻量并发 Playwright Web 后端、自动任务路由、JPEG/缩放截图编码（base64 截图的 PNG 编码目前约 95 ms）与 DPI 处理。
-- `tests/` 为会创建会话与沙盒的真机回归套件，并非 CI 测试。
+- **CI 与测试：** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `windows-latest` 上编译全部 5 个二进制、验证仓库外的非可编辑与 `--user` 安装，并运行 `test_router.py` 与 `test_ci_*.py`；`tests/` 下另有真机端到端回归套件。
+- **M3+（计划）：** 轻量并发 Playwright Web 后端、多显示器与单显示器 DPI 适配。
 
 ## 许可证
 

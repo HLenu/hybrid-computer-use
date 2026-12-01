@@ -830,7 +830,7 @@ def test_7_manager_idle_orphan_gc_and_mcp(results: Dict[str, Any]) -> None:
             return json.loads(proc.stdout.readline())
 
         init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        assert init["result"]["serverInfo"]["version"] == "0.2.0"
+        assert init["result"]["serverInfo"]["version"] == "0.4.0"
 
         tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tool_names = [t["name"] for t in tools["result"]["tools"]]

@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build native x64 binaries
+        shell: pwsh
+        run: ./native/build.ps1
+
+      - name: Install package (non-editable)
+        shell: pwsh
+        run: python -m pip install .
+
+      - name: Verify binary resolution (outside repo root)
+        shell: pwsh
+        run: |
+          Push-Location $env:TEMP
+          try {
+            python -c "import agy_computer; from agy_computer import ChildSessionBackend, HiddenDesktopBackend, IsolatedSandboxBackend; hd = HiddenDesktopBackend(); sb = IsolatedSandboxBackend(computer_id='ci-check'); cs = ChildSessionBackend(computer_id='ci-check'); assert (hd.bin_dir / 'AgyHiddenDesktopAgent.exe').is_file(), f'Missing AgyHiddenDesktopAgent.exe in {hd.bin_dir}'; assert sb.runner_exe.is_file(), f'Missing AgySandboxRunner.exe: {sb.runner_exe}'; assert (cs.bin_dir / 'AgyChildSessionHost.exe').is_file(), f'Missing AgyChildSessionHost.exe in {cs.bin_dir}'; print('Binary resolution OK (v' + agy_computer.__version__ + '):', hd.bin_dir)"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify non-editable --user install binary resolution (isolated PYTHONUSERBASE)
+        shell: pwsh
+        run: |
+          $userBase = Join-Path $env:TEMP ("agy_userbase_" + [Guid]::NewGuid().ToString("N"))
+          $env:PYTHONUSERBASE = $userBase
+          try {
+            python -m pip uninstall -y agy-computer | Out-Null
+            python -m pip install --user --no-deps .
+            Push-Location $env:TEMP
+            try {
+              python -c "import os, pathlib, agy_computer; from agy_computer.win32_utils import resolve_bin_dir; b = resolve_bin_dir().resolve(); ub = pathlib.Path(os.environ['PYTHONUSERBASE']).resolve(); assert str(b).lower().startswith(str(ub).lower()), f'Expected bin_dir under PYTHONUSERBASE {ub}, got {b}'; assert (b / 'AgyHiddenDesktopAgent.exe').is_file(); assert (b / 'AgyChildSessionHost.exe').is_file(); assert (b / 'AgySandboxRunner.exe').is_file(); print('User-install binary resolution OK:', b)"
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            Remove-Item Env:PYTHONUSERBASE -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force $userBase -ErrorAction SilentlyContinue
+            python -m pip install --no-deps . | Out-Null
+          }
+
+      - name: Run router unit tests
+        shell: pwsh
+        run: python tests/test_router.py
+
+      - name: Run CI unit tests
+        shell: pwsh
+        run: python -m unittest discover -s tests -p "test_ci_*.py"
+
+      - name: Verify AgyHiddenDesktopAgent.exe no-args exits with code 2
+        shell: pwsh
+        run: |
+          python -c "import subprocess, sys; p = subprocess.run(['bin/AgyHiddenDesktopAgent.exe'], capture_output=True, text=True, timeout=10); print('exit=', p.returncode, 'stderr=', p.stderr.strip()); sys.exit(0 if p.returncode == 2 else 1)"

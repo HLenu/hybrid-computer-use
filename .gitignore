@@ -10,6 +10,7 @@ experiments/**/*.pdb
 __pycache__/
 *.py[cod]
 *.egg-info/
+build/
 .pytest_cache/
 
 # Runtime logs, temp files & sensitive credentials
@@ -24,6 +25,7 @@ session_boot.json
 # Test outputs & experiment browser caches / screenshots
 tests/out/
 tests/out_v2/
+tests/out_v4/
 tests/out_m1/
 tests/out_m2/
 experiments/**/edge_profile*/

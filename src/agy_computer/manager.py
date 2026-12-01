@@ -13,18 +13,26 @@ Key M1 guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import shutil
+import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .backend import ComputerBackend
 from .child_session_backend import ChildSessionBackend
 from .hidden_desktop_backend import HiddenDesktopBackend
+from .router import is_child_session_environment_ready, select_backend
 from .sandbox_backend import IsolatedSandboxBackend
 from .win32_utils import (
     find_user_sessions_bounded,
     get_memory_status,
     logoff_session_bounded,
+    open_verified_regular_file_for_read,
+    reject_unsafe_path_syntax,
+    resolve_verified_workspace_root,
     run_with_timeout,
     validate_computer_id,
     wait_user_sessions_logged_off,
@@ -33,7 +41,7 @@ from .win32_utils import (
 BackendFactory = Callable[..., ComputerBackend]
 MemoryProvider = Callable[[], Dict[str, float]]
 
-_ACTIVE_CHILD_STATES = ("creating", "running", "warm_detached", "logging_off", "logoff_pending")
+_ACTIVE_CHILD_STATES = ("creating", "running", "warm_detached", "stopping", "logging_off", "logoff_pending")
 _VALID_CONFLICT_POLICIES = ("error", "evict_idle", "evict")
 
 
@@ -46,6 +54,7 @@ class _BackendSpec:
     factory: BackendFactory
     consumes_child_session_slot: bool = False
     reclaim_on_idle: bool = False
+    supports_file_transfer: bool = True
 
 
 @dataclass
@@ -66,6 +75,8 @@ class ComputerRecord:
     reclaimed_reason: Optional[str] = None
     reclaimed_at: Optional[float] = None
     reclaim_count: int = 0
+    generation: int = 0
+    detached_at_monotonic: Optional[float] = None
 
 
 class ComputerManager:
@@ -76,6 +87,7 @@ class ComputerManager:
         *,
         max_active_child_sessions: int = 1,
         idle_timeout_sec: Optional[float] = 300.0,
+        warm_idle_timeout_sec: Optional[float] = None,
         low_memory_threshold_mb: Optional[float] = 1536.0,
         low_memory_idle_sec: float = 15.0,
         min_session_age_sec: float = 15.0,
@@ -91,6 +103,14 @@ class ComputerManager:
             )
         self.max_active_child_sessions = 1
         self.idle_timeout_sec = float(idle_timeout_sec) if (idle_timeout_sec is not None and idle_timeout_sec > 0) else None
+        if warm_idle_timeout_sec is None:
+            self.warm_idle_timeout_sec = (
+                max(self.idle_timeout_sec * 3.0, 900.0) if self.idle_timeout_sec is not None else None
+            )
+        elif warm_idle_timeout_sec > 0:
+            self.warm_idle_timeout_sec = float(warm_idle_timeout_sec)
+        else:
+            self.warm_idle_timeout_sec = None
         self.low_memory_threshold_mb = (
             float(low_memory_threshold_mb) if (low_memory_threshold_mb is not None and low_memory_threshold_mb > 0) else None
         )
@@ -105,6 +125,7 @@ class ComputerManager:
         self._id_locks: Dict[str, threading.Lock] = {}
         self._records: Dict[str, ComputerRecord] = {}
         self._backend_types: Dict[str, _BackendSpec] = {}
+        self._next_generation = 0
         self._closed = False
         self.last_reaper_error: Optional[str] = None
         self.last_orphan_gc_error: Optional[str] = None
@@ -115,18 +136,21 @@ class ComputerManager:
             self._build_child_session_backend,
             consumes_child_session_slot=True,
             reclaim_on_idle=True,
+            supports_file_transfer=True,
         )
         self.register_backend_type(
             "hidden_desktop",
             self._build_hidden_desktop_backend,
             consumes_child_session_slot=False,
-            reclaim_on_idle=False,
+            reclaim_on_idle=True,
+            supports_file_transfer=False,
         )
         self.register_backend_type(
             "sandbox",
             self._build_sandbox_backend,
             consumes_child_session_slot=False,
             reclaim_on_idle=True,
+            supports_file_transfer=True,
         )
 
         if cleanup_orphan_sandboxes:
@@ -137,7 +161,11 @@ class ComputerManager:
 
         self._stop_event = threading.Event()
         self._reaper_thread: Optional[threading.Thread] = None
-        if self.reaper_interval_sec > 0 and (self.idle_timeout_sec is not None or self.low_memory_threshold_mb is not None):
+        if self.reaper_interval_sec > 0 and (
+            self.idle_timeout_sec is not None
+            or self.warm_idle_timeout_sec is not None
+            or self.low_memory_threshold_mb is not None
+        ):
             self._reaper_thread = threading.Thread(
                 target=self._reaper_loop,
                 name="agy-computer-reaper",
@@ -184,16 +212,19 @@ class ComputerManager:
         *,
         consumes_child_session_slot: bool = False,
         reclaim_on_idle: Optional[bool] = None,
+        supports_file_transfer: Optional[bool] = None,
     ) -> None:
         """Register a pluggable ComputerBackend factory (extension point for M2/M3 backends)."""
         if not isinstance(backend_type, str) or not backend_type.strip():
             raise ValueError("backend_type must be a non-empty string.")
         eff_reclaim = consumes_child_session_slot if reclaim_on_idle is None else bool(reclaim_on_idle)
+        eff_transfer = (backend_type != "hidden_desktop") if supports_file_transfer is None else bool(supports_file_transfer)
         with self._lock:
             self._backend_types[backend_type] = _BackendSpec(
                 factory=factory,
                 consumes_child_session_slot=consumes_child_session_slot,
                 reclaim_on_idle=eff_reclaim,
+                supports_file_transfer=eff_transfer,
             )
 
     def reclaim_orphan_sandboxes(self, shared_root: str = r"C:\ProgramData\AgyComputer") -> Dict[str, Any]:
@@ -282,9 +313,31 @@ class ComputerManager:
                     raise SessionLimitError(
                         f"Cannot evict busy child_session '{c.computer_id}' (state={c.state}, inFlight={in_flight})."
                     )
+                if hasattr(c.backend, "get_reclaim_guard"):
+                    guard = c.backend.get_reclaim_guard()
+                    if guard.get("protected"):
+                        raise SessionLimitError(
+                            f"Cannot evict protected child_session '{c.computer_id}' "
+                            f"(reason={guard.get('reason')})."
+                        )
+            prev_state = c.state
+            with self._lock:
+                cur = self._records.get(c.computer_id)
+                if cur is c and conflict_policy == "evict_idle":
+                    cur.state = "stopping"
             evict_res = self._destroy_record_locked_lifecycle(
-                c.computer_id, logoff=True, remove_record=False, reclaim_reason="evicted"
+                c.computer_id,
+                logoff=True,
+                remove_record=False,
+                reclaim_reason="evicted",
+                abort_if_takeover=(conflict_policy == "evict_idle"),
+                restore_state_on_abort=prev_state,
             )
+            if evict_res.get("aborted"):
+                raise SessionLimitError(
+                    f"Cannot evict protected child_session '{c.computer_id}' "
+                    f"(reason={evict_res.get('reason') or 'human_take_control'})."
+                )
             if not evict_res.get("sessionCleared", True):
                 raise SessionLimitError(
                     f"Evicted '{c.computer_id}' timed out while OS session is still logging off "
@@ -331,6 +384,112 @@ class ComputerManager:
                 f"{self.logoff_timeout_sec}s; retry shortly."
             )
 
+    def _trusted_parent_for_backend(self, backend: ComputerBackend) -> Optional[Path]:
+        sandbox_dir = getattr(backend, "sandbox_dir", None)
+        if sandbox_dir is not None:
+            return Path(sandbox_dir)
+        shared_root = getattr(backend, "shared_root", None)
+        if shared_root is not None:
+            return Path(shared_root) / "workspace"
+        return None
+
+    def _validate_handoff_preconditions(
+        self,
+        target_cid: str,
+        target_backend_type: str,
+        target_spec: _BackendSpec,
+        source_computer_id: str,
+        copy_files: Sequence[str],
+    ) -> None:
+        if not target_spec.supports_file_transfer:
+            raise RuntimeError(
+                f"Backend '{target_backend_type}' does not support workspace file transfer (uploadFile) "
+                f"required for copy_files handoff from '{source_computer_id}'."
+            )
+        src_cid = validate_computer_id(str(source_computer_id))
+        if src_cid == target_cid:
+            raise ValueError(
+                f"source_computer_id '{src_cid}' cannot equal target computer_id '{target_cid}' during handoff."
+            )
+        src_backend = self.get(src_cid, touch=False)
+        src_ws = getattr(src_backend, "workspace_dir", None)
+        if src_ws is None:
+            raise RuntimeError(
+                f"Artifact handoff requires workspace_dir on source '{src_cid}'."
+            )
+        resolve_verified_workspace_root(
+            Path(src_ws),
+            trusted_parent=self._trusted_parent_for_backend(src_backend),
+            create=False,
+        )
+        for raw_rel in copy_files:
+            rel_str = str(raw_rel)
+            reject_unsafe_path_syntax(rel_str, "copy_files[]", allow_absolute=False)
+            rel = Path(rel_str)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Path traversal blocked in copy_files: {rel_str!r}")
+
+    def _transfer_workspace_files(
+        self,
+        source_computer_id: str,
+        target_backend: ComputerBackend,
+        copy_files: Sequence[str],
+    ) -> List[Dict[str, Any]]:
+        src_backend = self.get(source_computer_id, touch=True)
+        src_ws = getattr(src_backend, "workspace_dir", None)
+        if src_ws is None or not hasattr(target_backend, "uploadFile"):
+            raise RuntimeError(
+                f"Artifact handoff requires workspace_dir on source '{source_computer_id}' and uploadFile on target."
+            )
+        src_trusted_parent = self._trusted_parent_for_backend(src_backend)
+        src_ws_canon = resolve_verified_workspace_root(
+            Path(src_ws),
+            trusted_parent=src_trusted_parent,
+            create=False,
+        )
+        transferred: List[Dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="agy_handoff_") as tmp_dir:
+            for raw_rel in copy_files:
+                rel_str = str(raw_rel)
+                reject_unsafe_path_syntax(rel_str, "copy_files[]", allow_absolute=False)
+                rel = Path(rel_str)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"Path traversal blocked in copy_files: {rel_str!r}")
+                candidate = src_ws_canon / rel
+                fd, final_src, _ = open_verified_regular_file_for_read(
+                    src_ws_canon,
+                    candidate,
+                    trusted_parent=src_trusted_parent,
+                )
+                tmp_path = Path(tmp_dir) / rel.name
+                fd_wrapped = False
+                try:
+                    with os.fdopen(fd, "rb") as src_fh:
+                        fd_wrapped = True
+                        with open(tmp_path, "wb") as dst_fh:
+                            shutil.copyfileobj(src_fh, dst_fh, length=65536)
+                finally:
+                    if not fd_wrapped:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                up_res = target_backend.uploadFile(str(tmp_path), dest_name=str(rel))
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                transferred.append(
+                    {
+                        "relativePath": str(rel),
+                        "sourcePath": str(final_src),
+                        "targetPath": up_res.get("agentPath"),
+                        "bytes": up_res.get("bytes"),
+                    }
+                )
+        return transferred
+
     def create(
         self,
         computer_id: str = "default",
@@ -342,6 +501,51 @@ class ComputerManager:
         cid = validate_computer_id(computer_id)
         if conflict_policy not in _VALID_CONFLICT_POLICIES:
             raise ValueError(f"Invalid conflict_policy {conflict_policy!r}; expected one of {_VALID_CONFLICT_POLICIES}.")
+
+        # Pop router-only and artifact-handoff kwargs before forwarding to backend factories.
+        task_hint = kwargs.pop("task_hint", "")
+        requires_gui = kwargs.pop("requires_gui", None)
+        untrusted = bool(kwargs.pop("untrusted", False))
+        needs_preview = bool(kwargs.pop("needs_preview", False))
+        needs_full_gui = bool(kwargs.pop("needs_full_gui", False))
+        source_computer_id = kwargs.pop("source_computer_id", None)
+        copy_files = kwargs.pop("copy_files", None)
+        wants_handoff = bool(source_computer_id and copy_files)
+
+        routing_decision_dict: Optional[Dict[str, Any]] = None
+        if backend == "auto":
+            avail_mb: Optional[float] = None
+            try:
+                mem = self._memory_provider()
+                avail_mb = float(mem["availPhysMb"])
+            except Exception:
+                avail_mb = None
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("ComputerManager is closed.")
+                child_busy = bool(self._active_child_records(exclude_id=cid))
+                registered = [
+                    name
+                    for name, sp in sorted(self._backend_types.items())
+                    if (not wants_handoff) or sp.supports_file_transfer
+                ]
+            decision = select_backend(
+                task_hint=str(task_hint or ""),
+                requires_gui=requires_gui,
+                untrusted=untrusted,
+                needs_preview=needs_preview,
+                needs_full_gui=needs_full_gui,
+                needs_file_transfer=wants_handoff,
+                allow_network=bool(kwargs.get("allow_network", False)),
+                avail_memory_mb=avail_mb,
+                low_memory_threshold_mb=self.low_memory_threshold_mb if self.low_memory_threshold_mb is not None else 1536.0,
+                child_session_slot_busy=child_busy,
+                child_session_available=is_child_session_environment_ready(),
+                registered_backends=registered,
+            )
+            backend = decision.backend
+            routing_decision_dict = decision.to_dict()
+
         with self._lock:
             if self._closed:
                 raise RuntimeError("ComputerManager is closed.")
@@ -353,19 +557,79 @@ class ComputerManager:
                 existing is not None and existing.consumes_child_slot
             )
 
+        # Validate handoff capability & source paths BEFORE destroying any existing session or starting target!
+        if wants_handoff:
+            self._validate_handoff_preconditions(
+                cid,
+                backend,
+                spec,
+                str(source_computer_id),
+                list(copy_files),
+            )
+
         id_lock = self._get_id_lock(cid)
         if needs_child_lock:
             with self._child_lifecycle_lock, id_lock:
-                return self._create_inner(cid, backend, spec, conflict_policy, kwargs)
-        with id_lock:
-            # Recheck under per-ID lock in case same ID became a child_session before lock acquisition.
-            with self._lock:
-                cur = self._records.get(cid)
-                became_child = cur is not None and cur.consumes_child_slot
-            if not became_child:
-                return self._create_inner(cid, backend, spec, conflict_policy, kwargs)
-        with self._child_lifecycle_lock, id_lock:
-            return self._create_inner(cid, backend, spec, conflict_policy, kwargs)
+                res = self._create_inner(cid, backend, spec, conflict_policy, kwargs)
+                created_gen = self.get_record_generation(cid)
+        else:
+            with id_lock:
+                # Recheck under per-ID lock in case same ID became a child_session before lock acquisition.
+                with self._lock:
+                    cur = self._records.get(cid)
+                    became_child = cur is not None and cur.consumes_child_slot
+                if not became_child:
+                    res = self._create_inner(cid, backend, spec, conflict_policy, kwargs)
+                    created_gen = self.get_record_generation(cid)
+                else:
+                    res = None  # type: ignore[assignment]
+                    created_gen = None
+            if res is None:
+                with self._child_lifecycle_lock, id_lock:
+                    res = self._create_inner(cid, backend, spec, conflict_policy, kwargs)
+                    created_gen = self.get_record_generation(cid)
+
+        if routing_decision_dict is not None:
+            res["routing"] = routing_decision_dict
+        if wants_handoff:
+            try:
+                target_backend, cur_gen = self.get_with_generation(cid, touch=True)
+                if created_gen is not None and cur_gen != created_gen:
+                    raise RuntimeError(
+                        f"Target computer '{cid}' generation changed before artifact handoff completed."
+                    )
+                res["transferredFiles"] = self._transfer_workspace_files(
+                    str(source_computer_id),
+                    target_backend,
+                    list(copy_files),
+                )
+            except Exception:
+                # Tear down the newly created target generation so failed handoff never leaks a live backend!
+                self._rollback_created_generation(cid, created_gen, is_child=spec.consumes_child_session_slot)
+                raise
+        return res
+
+    def _rollback_created_generation(self, cid: str, created_gen: Optional[int], *, is_child: bool) -> None:
+        if created_gen is None:
+            return
+        id_lock = self._get_id_lock(cid)
+        try:
+            if is_child:
+                with self._child_lifecycle_lock, id_lock:
+                    with self._lock:
+                        rec = self._records.get(cid)
+                        if rec is None or rec.generation != created_gen:
+                            return
+                    self._destroy_record_locked_lifecycle(cid, logoff=True, remove_record=True)
+            else:
+                with id_lock:
+                    with self._lock:
+                        rec = self._records.get(cid)
+                        if rec is None or rec.generation != created_gen:
+                            return
+                    self._destroy_record_locked_lifecycle(cid, logoff=True, remove_record=True)
+        except Exception:
+            pass
 
     def _create_inner(
         self,
@@ -400,7 +664,10 @@ class ComputerManager:
                     raise
                 now_mono = time.monotonic()
                 with self._lock:
+                    self._next_generation += 1
+                    existing.generation = self._next_generation
                     existing.state = "running"
+                    existing.detached_at_monotonic = None
                     existing.session_id = info.get("sessionId")
                     existing.last_activity_monotonic = now_mono
                     # Preserve original ready_at_monotonic if reattached to the exact same OS session; otherwise reset cooldown.
@@ -442,6 +709,8 @@ class ComputerManager:
         with self._lock:
             if self._closed:
                 raise RuntimeError("ComputerManager is closed.")
+            self._next_generation += 1
+            rec.generation = self._next_generation
             self._records[cid] = rec
 
         try:
@@ -485,7 +754,13 @@ class ComputerManager:
             raise RuntimeError("ComputerManager was closed while creating computer.")
         return {"computerId": cid, **info}
 
-    def get(self, computer_id: str = "default") -> ComputerBackend:
+    def get_record_generation(self, computer_id: str = "default") -> Optional[int]:
+        cid = validate_computer_id(computer_id)
+        with self._lock:
+            rec = self._records.get(cid)
+            return rec.generation if rec is not None else None
+
+    def get_with_generation(self, computer_id: str = "default", *, touch: bool = True) -> Tuple[ComputerBackend, int]:
         cid = validate_computer_id(computer_id)
         with self._lock:
             rec = self._records.get(cid)
@@ -496,8 +771,13 @@ class ComputerManager:
                 raise RuntimeError(
                     f"Computer '{cid}' is not running (state={rec.state}{extra}). Call computer_create to start/reattach it."
                 )
-            rec.last_activity_monotonic = time.monotonic()
-            return rec.backend
+            if touch:
+                rec.last_activity_monotonic = time.monotonic()
+            return rec.backend, rec.generation
+
+    def get(self, computer_id: str = "default", *, touch: bool = True) -> ComputerBackend:
+        backend, _ = self.get_with_generation(computer_id, touch=touch)
+        return backend
 
     def touch(self, computer_id: str = "default") -> None:
         cid = validate_computer_id(computer_id)
@@ -515,6 +795,8 @@ class ComputerManager:
         logoff: Optional[bool] = None,
         remove_record: bool = True,
         reclaim_reason: Optional[str] = None,
+        abort_if_takeover: bool = False,
+        restore_state_on_abort: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             rec = self._records.get(cid)
@@ -535,6 +817,7 @@ class ComputerManager:
                     "sessionCleared": False,
                     "note": "logoff_pending",
                 }
+            prev_state = restore_state_on_abort or rec.state
             do_logoff = (not rec.keep_session_alive) if logoff is None else bool(logoff)
             if rec.consumes_child_slot and do_logoff:
                 rec.state = "logging_off"
@@ -545,7 +828,7 @@ class ComputerManager:
             if isinstance(rec.backend, ChildSessionBackend):
                 if do_logoff:
                     completed, res = run_with_timeout(
-                        lambda: rec.backend.destroy(logoff=logoff),
+                        lambda: rec.backend.destroy(logoff=logoff, abort_if_takeover=abort_if_takeover),
                         timeout_sec=hard_limit,
                     )
                     if not completed:
@@ -577,13 +860,22 @@ class ComputerManager:
                         self._records.pop(cid, None)
             raise
 
+        if res.get("aborted"):
+            with self._lock:
+                if self._records.get(cid) is rec:
+                    rec.state = prev_state
+                    rec.logoff_pending = False
+            return {"computerId": cid, **res}
+
         kept_alive = bool(res.get("keptAlive", False))
         session_cleared = bool(res.get("sessionCleared", True))
         with self._lock:
             if kept_alive:
+                now_mono = time.monotonic()
                 rec.state = "warm_detached"
                 rec.logoff_pending = False
-                rec.last_activity_monotonic = time.monotonic()
+                rec.last_activity_monotonic = now_mono
+                rec.detached_at_monotonic = now_mono
             elif rec.consumes_child_slot and do_logoff and not session_cleared:
                 # Never leave dirty 'logging_off' and never prematurely free the Child Session slot!
                 rec.state = "logoff_pending"
@@ -628,14 +920,73 @@ class ComputerManager:
             self._refresh_pending_logoffs(probe_timeout_sec=1.5)
             return self._destroy_record_locked_lifecycle(cid, logoff=logoff, remove_record=True)
 
-    def reclaim_idle(self, force_low_memory: bool = False, *, respect_cooldown: bool = True) -> Dict[str, Any]:
-        """Reclaim idle Child Sessions (idle/low-memory) and idle sandboxes (idle timeout)."""
+    def _is_guard_blocking(self, guard: Optional[Dict[str, Any]], *, force_interactive: bool) -> bool:
+        if not guard or not guard.get("protected"):
+            return False
+        if force_interactive and guard.get("reason") in ("human_take_control", "preview_paused"):
+            return False
+        return True
+
+    def _compute_child_reclaim_reason(
+        self,
+        rec: ComputerRecord,
+        idle_sec: float,
+        avail_mb: float,
+        now_mono: float,
+        *,
+        force_low_memory: bool,
+        respect_cooldown: bool,
+        guard: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Optional[str], float]:
+        if rec.state == "warm_detached":
+            warm_idle = max(0.0, now_mono - (rec.detached_at_monotonic or rec.last_activity_monotonic))
+            if self.warm_idle_timeout_sec is not None and warm_idle >= self.warm_idle_timeout_sec:
+                return "warm_idle_timeout", warm_idle
+            if force_low_memory:
+                return "low_memory", warm_idle
+            if (
+                self.low_memory_threshold_mb is not None
+                and avail_mb < self.low_memory_threshold_mb
+                and warm_idle >= self.low_memory_idle_sec
+            ):
+                return "low_memory", warm_idle
+            return None, warm_idle
+
+        if respect_cooldown and rec.state == "running":
+            if max(0.0, now_mono - rec.ready_at_monotonic) < self.min_session_age_sec:
+                return None, idle_sec
+
+        effective_idle = idle_sec
+        if guard and guard.get("previewVisible") and guard.get("lastInputIdleSec") is not None:
+            effective_idle = min(idle_sec, float(guard["lastInputIdleSec"]))
+
+        if self.idle_timeout_sec is not None and effective_idle >= self.idle_timeout_sec:
+            return "idle_timeout", effective_idle
+        if force_low_memory:
+            return "low_memory", effective_idle
+        if (
+            self.low_memory_threshold_mb is not None
+            and avail_mb < self.low_memory_threshold_mb
+            and effective_idle >= self.low_memory_idle_sec
+        ):
+            return "low_memory", effective_idle
+        return None, effective_idle
+
+    def reclaim_idle(
+        self,
+        force_low_memory: bool = False,
+        *,
+        respect_cooldown: bool = True,
+        force_interactive: bool = False,
+    ) -> Dict[str, Any]:
+        """Reclaim idle Child Sessions (idle/low-memory) and idle sandboxes/hidden desktops (idle timeout)."""
         self._refresh_pending_logoffs(probe_timeout_sec=1.5)
         mem_before = self._memory_provider()
         avail_mb = float(mem_before["availPhysMb"])
         now_mono = time.monotonic()
 
-        candidates: List[Tuple[str, str, float, bool, ComputerRecord]] = []
+        # 1. Snapshot eligible records under self._lock first (no RPC/I/O while holding self._lock).
+        snapshot: List[Tuple[str, float, bool, ComputerRecord]] = []
         with self._lock:
             for cid, rec in self._records.items():
                 if not (rec.consumes_child_slot or rec.reclaim_on_idle) or rec.state not in ("running", "warm_detached"):
@@ -643,32 +994,38 @@ class ComputerManager:
                 in_flight, idle_sec = self._record_activity_info(rec)
                 if in_flight > 0:
                     continue
-                if rec.consumes_child_slot:
-                    # Post-logon cooldown prevents tearing down a freshly logged-in session while WUDFHost/Shell initialize.
-                    if respect_cooldown and rec.state == "running":
-                        session_age = max(0.0, now_mono - rec.ready_at_monotonic)
-                        if session_age < self.min_session_age_sec:
-                            continue
-                    reason: Optional[str] = None
-                    if self.idle_timeout_sec is not None and idle_sec >= self.idle_timeout_sec:
-                        reason = "idle_timeout"
-                    elif force_low_memory:
-                        reason = "low_memory"
-                    elif (
-                        self.low_memory_threshold_mb is not None
-                        and avail_mb < self.low_memory_threshold_mb
-                        and idle_sec >= self.low_memory_idle_sec
-                    ):
-                        reason = "low_memory"
-                else:
-                    # Lightweight headless backends (e.g. sandbox) reclaim on idle timeout without low-memory pressure.
-                    reason = (
-                        "idle_timeout"
-                        if (self.idle_timeout_sec is not None and idle_sec >= self.idle_timeout_sec)
-                        else None
-                    )
-                if reason is not None:
-                    candidates.append((cid, reason, idle_sec, rec.consumes_child_slot, rec))
+                snapshot.append((cid, idle_sec, rec.consumes_child_slot, rec))
+
+        # 2. Evaluate guards OUTSIDE self._lock.
+        candidates: List[Tuple[str, str, float, bool, ComputerRecord]] = []
+        skipped: List[Dict[str, Any]] = []
+        for cid, idle_sec, is_child, rec in snapshot:
+            guard: Optional[Dict[str, Any]] = None
+            if hasattr(rec.backend, "get_reclaim_guard"):
+                guard = rec.backend.get_reclaim_guard()
+                if self._is_guard_blocking(guard, force_interactive=force_interactive):
+                    skipped.append({"computerId": cid, "reason": guard.get("reason")})
+                    continue
+
+            if is_child:
+                reason, eff_idle = self._compute_child_reclaim_reason(
+                    rec,
+                    idle_sec,
+                    avail_mb,
+                    now_mono,
+                    force_low_memory=force_low_memory,
+                    respect_cooldown=respect_cooldown,
+                    guard=guard,
+                )
+            else:
+                eff_idle = idle_sec
+                reason = (
+                    "idle_timeout"
+                    if (self.idle_timeout_sec is not None and idle_sec >= self.idle_timeout_sec)
+                    else None
+                )
+            if reason is not None:
+                candidates.append((cid, reason, eff_idle, is_child, rec))
 
         reclaimed: List[Dict[str, Any]] = []
         for cid, reason, idle_sec, is_child, orig_rec in candidates:
@@ -682,19 +1039,49 @@ class ComputerManager:
                         in_flight, cur_idle = self._record_activity_info(rec)
                         if in_flight > 0:
                             continue
-                        if respect_cooldown and rec.state == "running":
-                            if max(0.0, time.monotonic() - rec.ready_at_monotonic) < self.min_session_age_sec:
-                                continue
-                        if reason == "idle_timeout" and (self.idle_timeout_sec is None or cur_idle < self.idle_timeout_sec):
+
+                    # Re-check guard OUTSIDE self._lock right before destroying so human Take Control
+                    # starting mid-reclaim is never killed.
+                    recheck_guard: Optional[Dict[str, Any]] = None
+                    if hasattr(orig_rec.backend, "get_reclaim_guard"):
+                        recheck_guard = orig_rec.backend.get_reclaim_guard()
+                        if self._is_guard_blocking(recheck_guard, force_interactive=force_interactive):
+                            skipped.append({"computerId": cid, "reason": recheck_guard.get("reason")})
                             continue
-                        if reason == "low_memory" and not force_low_memory and cur_idle < self.low_memory_idle_sec:
+
+                    with self._lock:
+                        rec = self._records.get(cid)
+                        if rec is not orig_rec or rec.state not in ("running", "warm_detached"):
                             continue
+                        in_flight, cur_idle = self._record_activity_info(rec)
+                        if in_flight > 0:
+                            continue
+                        recheck_reason, _ = self._compute_child_reclaim_reason(
+                            rec,
+                            cur_idle,
+                            avail_mb,
+                            time.monotonic(),
+                            force_low_memory=force_low_memory,
+                            respect_cooldown=respect_cooldown,
+                            guard=recheck_guard,
+                        )
+                        if recheck_reason is None:
+                            continue
+                        # Mark stopping atomically inside final check so get() cannot admit new work before teardown.
+                        prev_state = rec.state
+                        rec.state = "stopping"
+
                     res = self._destroy_record_locked_lifecycle(
                         cid,
                         logoff=True,
                         remove_record=False,
                         reclaim_reason=reason,
+                        abort_if_takeover=(not force_interactive),
+                        restore_state_on_abort=prev_state,
                     )
+                    if res.get("aborted"):
+                        skipped.append({"computerId": cid, "reason": res.get("reason") or "human_take_control"})
+                        continue
                     reclaimed.append(
                         {
                             "computerId": cid,
@@ -739,6 +1126,7 @@ class ComputerManager:
         mem_after = self._memory_provider() if reclaimed else mem_before
         return {
             "reclaimed": reclaimed,
+            "skipped": skipped,
             "memoryBefore": mem_before,
             "memoryAfter": mem_after,
         }
@@ -789,6 +1177,7 @@ class ComputerManager:
             "registeredBackends": self.registered_backend_types(),
             "policy": {
                 "idleTimeoutSec": self.idle_timeout_sec,
+                "warmIdleTimeoutSec": self.warm_idle_timeout_sec,
                 "lowMemoryThresholdMb": self.low_memory_threshold_mb,
                 "lowMemoryIdleSec": self.low_memory_idle_sec,
                 "minSessionAgeSec": self.min_session_age_sec,

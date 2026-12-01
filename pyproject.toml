@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-computer"
-version = "0.3.0"
+version = "0.4.0"
 description = "hybrid-computer-use: isolated Windows Computer Use MCP server (Child Session desktop + AppContainer sandbox), built for Antigravity"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -28,3 +28,6 @@ agy-computer-mcp = "agy_computer.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/agy_computer/bin" = ["bin/*.exe"]

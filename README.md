@@ -10,7 +10,7 @@ English | [简体中文](README_CN.md)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![MCP Server](https://img.shields.io/badge/MCP-Server-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
-![Release](https://img.shields.io/badge/release-v0.3.0-blue)
+![Release](https://img.shields.io/badge/release-v0.4.0-blue)
 
 </div>
 
@@ -26,11 +26,11 @@ Originally built for **[Antigravity](https://antigravity.google) (`agy`)**, and 
 | Untrusted code | Runs with your user rights | AppContainer + JobObject: no network by default, hard memory/process caps, sealed workspace |
 | Setup | Hypervisor, images, licences | Build ~5 small helpers from source with the in-box `csc.exe` |
 
-Two isolation layers, chosen per task (`backend` argument of `computer_create`):
+Isolation layers, chosen explicitly or automatically via `backend="auto"` in `computer_create` (`task_hint`, `requires_gui`, `untrusted`, `needs_preview`, `needs_full_gui`; `untrusted=true` never falls back to `hidden_desktop`):
 
-- **`child_session`** — a full second Windows session for a dedicated least-privilege user: real `SendInput`, UI Automation, menus, drag, GPU/Chromium, live preview, human "Take Control".
+- **`child_session`** — a full second Windows session for a dedicated least-privilege user: real `SendInput`, UI Automation, menus, drag, GPU/Chromium, live preview, quiesced human "Take Control".
 - **`sandbox`** — headless AppContainer + JobObject for untrusted CLI/scripts/archives. No restart, no Child Session, many instances in parallel.
-- `hidden_desktop` — instant `CreateDesktopW` desktop for cheap GUI probes (PostMessage/UIA only).
+- **`hidden_desktop`** — instant `CreateDesktopW` desktop for cheap GUI probes (PostMessage/UIA only).
 
 ## Architecture
 
@@ -57,10 +57,12 @@ All numbers are real-machine results from [`docs/`](docs) (Windows 11 IoT Enterp
 
 | Area | Result | Source |
 | :--- | :--- | :--- |
-| Child Session hot reconnect | **9–27 ms** (23 ms in the latest run), state and open apps preserved (Phase 0 baseline: 49 ms) | M1 / M2 reports |
-| Child Session cold start | 15.7–17.8 s with reused profile (43.5 s for a brand-new profile) | Phase 0 / M1 / M2 |
-| `ping` RTT | P50 **2.46 ms** (baseline 31.4 ms, -92%) | M1 §2.4 |
-| `screenshot(base64=False)` | P50 26.9–42.7 ms (baseline 62.4 ms) | M1 §2.4 |
+| Child Session hot reconnect | **9–27 ms** (24 ms in latest v0.4.0 run), state and open apps preserved (Phase 0 baseline: 49 ms) | M1 / M2 / v0.4.0 |
+| Child Session cold start | 15.7–18.9 s with reused profile (43.5 s for a brand-new profile) | Phase 0 / M1 / M2 / v0.4.0 |
+| `ping` RTT (persistent TCP pool) | Child Session P50 **0.09–0.12 ms** (P95 0.16–0.18 ms; v0.3.0: 2.46 ms, Phase 0: 31.4 ms); `hidden_desktop` P50 **0.09 ms** (P95 0.17 ms) | v0.4.0 |
+| `inspectUI` (27 elements, `CacheRequest`) | P50 **5.6–12.0 ms** | v0.4.0 |
+| `screenshot` (Child Session 1280×800 base64) | PNG P50 **63.8 ms** (556 KB b64) → **JPEG Q75 P50 31.6 ms** (95 KB b64, -83% payload, 2× faster); `scale=0.75` JPEG Q75 **59 KB b64** (-89%) | v0.4.0 |
+| `observe` (Child Session windows + UIA + base64) | PNG P50 **64.0 ms** → **JPEG Q75 P50 30.7 ms** (2.1× faster); `hidden_desktop` P50 **45.3 ms** | v0.4.0 |
 | Child Session RAM | ~1.53–1.64 GB private commit + ~287 MB VRAM while alive | Phase 0 §2.1 |
 | Low-memory auto-reclaim | Triggered at 1536 MB threshold; logoff in 7.0 s; free RAM **1353.5 → 2598.1 MB** (+1.22 GB) | M1 §2.3 |
 | Sandbox create / exec / destroy | **203 ms** / 55 ms / 213 ms (AppContainer profile 20 ms) | M2 §2.2 |
@@ -79,12 +81,13 @@ Requirements: Windows 10/11 x64 (**Pro / Enterprise / LTSC** for `child_session`
 git clone https://github.com/HLenu/hybrid-computer-use.git
 cd hybrid-computer-use
 .\native\build.ps1        # 1. compile bin\*.exe from source (uses the .NET Framework csc.exe shipped with Windows)
-pip install -e .          # 2. editable install is REQUIRED
+pip install .             # 2. standard install (or `pip install --user .`, or `pip install -e .` for dev)
 ```
 
 - **Why build locally?** The helpers are small unsigned .NET executables. Distributing unsigned binaries triggers SmartScreen / antivirus false positives and asks you to trust an opaque blob. Source only: compile in seconds and audit `native\*.cs`.
-- **Why `pip install -e .`?** The Python package resolves native binaries relative to the repository (`<repo>\bin`). A regular (non-editable) install copies the package away from `bin\` and the helpers will not be found.
+- **Packaging:** `pip install .` (including `--user`) installs `bin\*.exe` into `share/agy_computer/bin` and resolves them via distribution metadata (`resolve_bin_dir()`), so `agy-computer-mcp` works outside the repository root just like `pip install -e .`. Optional override: `AGY_COMPUTER_BIN_DIR`.
 - 3. Register the server in your MCP client (below). `sandbox` works immediately; for `child_session` run **once** from an elevated PowerShell: `.\scripts\setup_agent_env.ps1` (creates a standard, non-admin `AgyDesktopAgent` user; revert with `.\scripts\cleanup_agent_env.ps1`).
+- **Upgrading from v0.3.0 to v0.4.0:** re-run elevated `.\scripts\setup_agent_env.ps1` once so `sessions\` and `sandbox\` are ACL-sealed from `AgyDesktopAgent` (v0.4.0 enforces this before persisting `controlToken`).
 
 ## Connect your client
 
@@ -114,7 +117,7 @@ command = "agy-computer-mcp"
 
 **Agent Skill** — copy [`SKILL.md`](SKILL.md) into your agent's skills folder (e.g. `<skills-dir>/hybrid-computer-use/SKILL.md`). It tells the agent which backend to pick and how to call every tool.
 
-Tuning env vars: `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5).
+Tuning env vars: `AGY_COMPUTER_BACKEND` (`child_session` | `sandbox` | `hidden_desktop` | `auto`), `AGY_COMPUTER_BIN_DIR`, `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_WARM_IDLE_TIMEOUT_SEC`, `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5), `AGY_MCP_PRETTY_JSON` (`1` for indented tool JSON; compact by default).
 
 ## The 25 tools
 
@@ -130,11 +133,20 @@ All accept an optional `computer_id` (default `"default"`) except the two pool t
 | Processes & files | `computer_launch`, `computer_exec`, `computer_upload_file`, `computer_download_file` |
 | Control | `computer_pause`, `computer_resume`, `computer_preview` |
 
-`sandbox` supports `exec`, upload/download, status, pause/resume and pool tools; every GUI tool fails fast with an error. See [`SKILL.md`](SKILL.md).
+`sandbox` supports `exec`, upload/download, status, pause/resume and pool tools; every GUI tool fails fast with an error. Key v0.4.0 capabilities:
 
-## Security model
+- **Routing & artifact handoff:** `computer_create` supports `backend="auto"` (`task_hint`, `requires_gui`, `untrusted`, `needs_preview`, `needs_full_gui`) and `source_computer_id` + `copy_files` to transfer verified regular files between transfer-capable backends (`sandbox` ↔ `child_session`).
+- **Fast perception & generation-tagged refs:** `computer_observe` and `computer_screenshot` accept `image_format` (`"jpeg"` default in MCP, `"png"` optional), `image_quality` (10–100, default 75), and `image_scale` (0.25–1.0, default 1.0); non-annotated `computer_observe` runs screenshot capture and UIA tree walk in parallel with `CacheRequest` prefetch. `computer_observe` / `computer_inspect_ui` emit `e1@N..eK@N` refs tagged with `uiGeneration`; `computer_invoke` / `computer_set_value` accept optional `ui_generation` and reject stale or bare refs fail-fast.
+- **Bounded exec:** `computer_exec` accepts `max_output_bytes` (default 2 MB per stream; returns `stdoutTruncated`/`stderrTruncated`); native GUI agents isolate child trees with `CreateProcessW(CREATE_SUSPENDED)` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `JobObject(KILL_ON_JOB_CLOSE)`.
+
+See [`SKILL.md`](SKILL.md).
+
+## Security & concurrency model
 
 - Runtime needs no SYSTEM, no scheduled-task creation and no admin rights; the agent user is a standard user, never in `Administrators`. Credentials are DPAPI-protected.
+- **RPC & ACL hardening:** zero-TOCTOU `:0` port `agentReady` handshake (nonce-pinned), split `ControlToken` (host-only) vs `AgentToken` (session-scoped) with constant-time comparison, bounded RPC frames and connection caps. `setup_agent_env.ps1` seals `sessions\` and `sandbox\` (SYSTEM/Admins/host only), keeps `SharedRoot` RX-only non-inherited for `AgyDesktopAgent`, and grants Modify only on `workspace\`.
+- **Quiesced Human Take Control & Reaper guards:** host acquires an agent takeover lease and waits for active GUI input (including abortable drags) to quiesce before opening interactive input; Reaper and `evict_idle` protect `human_take_control`, `preview_paused`, `active_input`, and `active_background_exec`.
+- **TOCTOU-safe transfers & MCP concurrency:** workspace transfers anchor against workspace-root junctions/reparse points, pin directory handles on upload, and check hardlinks. The MCP server uses forced binary UTF-8 stdio, concurrent control/work thread pools, per-`computer_id` FIFO lanes with generation binding, and JSON-RPC 2.0 `notifications/cancelled`.
 - Sandbox: per-instance AppContainer SID, protected DACL (no inherited ACEs), process token verified before resume, JobObject memory/process limits, sanitized environment, TOCTOU-safe file transfer, crash-orphan GC.
 - Antivirus (360 / Huorong / Defender) notes and threat table: [`SECURITY_AND_AV_MITIGATION.md`](SECURITY_AND_AV_MITIGATION.md). Design details: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -142,9 +154,8 @@ All accept an optional `computer_id` (default `"default"`) except the two pool t
 
 - Only **one** active Child Session at a time; it needs ~1.5 GB RAM while alive.
 - `sandbox` is headless, shares the host kernel (not a VM), and cannot run **.NET Framework 4.x** programs (reported as `runtimeIncompatible`, status `0x8007045A`).
-- Backend selection is manual (guided by `SKILL.md`).
-- **M3 (planned):** lightweight concurrent Playwright web backend, automatic task routing, JPEG/scaled screenshot encoding (PNG encode currently ~95 ms for base64 screenshots) and DPI handling.
-- `tests/` are real-machine regression suites that create sessions and sandboxes; they are not CI tests.
+- **CI & tests:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on `windows-latest` builds all 5 binaries, verifies non-editable + `--user` install outside the repo, and runs `test_router.py` + `test_ci_*.py`; `tests/` also holds real-machine E2E regression suites.
+- **M3+ (planned):** lightweight concurrent Playwright web backend and multi-monitor / per-monitor DPI handling.
 
 ## License
 
