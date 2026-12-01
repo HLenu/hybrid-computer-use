@@ -111,11 +111,14 @@ function Set-CleanDirAcl {
         [string]$Path,
         [System.Security.AccessControl.FileSystemAccessRule[]]$Rules
     )
-    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec = Get-Acl -LiteralPath $Path
     $sec.SetAccessRuleProtection($true, $false)
+    foreach ($rule in $sec.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
+        $sec.RemoveAccessRuleAll($rule)
+    }
     $sec.SetOwner($currentIdentity.User)
     foreach ($r in $Rules) { $sec.AddAccessRule($r) }
-    Set-Acl -Path $Path -AclObject $sec
+    Set-Acl -LiteralPath $Path -AclObject $sec
 }
 
 $adminRules = @(
