@@ -112,15 +112,17 @@ class TestManagerLifecycle(unittest.TestCase):
     def test_missing_sandbox_runner_preserves_orphan_metadata(self):
         with tempfile.TemporaryDirectory() as temp:
             sandbox = IsolatedSandboxBackend(computer_id="missing-runner", shared_root=temp, bin_dir=temp)
-            with self.assertRaises(FileNotFoundError):
-                sandbox.create()
-            self.assertFalse(sandbox.meta_file.exists())
             sandbox.sandbox_dir.mkdir(parents=True)
             sandbox.meta_file.write_text("{}", encoding="utf-8")
             with self.assertRaises(FileNotFoundError):
                 sandbox.destroy()
             self.assertTrue(sandbox.meta_file.exists())
             self.assertTrue(sandbox.sandbox_dir.exists())
+
+            new_sandbox = IsolatedSandboxBackend(computer_id="never-created", shared_root=temp, bin_dir=temp)
+            with self.assertRaises(FileNotFoundError):
+                new_sandbox.create()
+            self.assertFalse(new_sandbox.meta_file.exists())
 
 
 class TestRpcLifecycle(unittest.TestCase):
@@ -242,7 +244,7 @@ class TestMcpCapacity(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "nt", "requires a Windows native binary")
-class TestNativeAgentRotation(unittest.TestCase):
+class TestNativeAgentLifecycle(unittest.TestCase):
     def test_idle_connections_are_closed_on_listener_rotation(self):
         exe = ROOT / "bin" / "AgySessionAgent.exe"
         if not exe.is_file():
@@ -288,6 +290,36 @@ class TestNativeAgentRotation(unittest.TestCase):
                     sock.close()
                 process.kill()
                 process.wait(timeout=5)
+
+    def test_hidden_launch_job_is_reaped_when_agent_terminates(self):
+        from agy_computer.hidden_desktop_backend import HiddenDesktopBackend
+        from stress_windows_lifecycle import child_processes
+
+        bin_dir = ROOT / "bin"
+        if not (bin_dir / "AgyHiddenDesktopAgent.exe").is_file():
+            self.skipTest("run native/build.ps1 to build AgyHiddenDesktopAgent.exe")
+        backend = HiddenDesktopBackend(bin_dir=str(bin_dir))
+        identities = []
+        try:
+            backend.create()
+            command = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+            launch = backend.launch(f'"{command}"', args="/d /c ping.exe -t 127.0.0.1 >nul", wait_ms=100)
+            root_pid = launch["pid"]
+            identities.append((root_pid, win32_utils.get_process_creation_time(root_pid)))
+            descendants = child_processes(root_pid)
+            self.assertTrue(descendants, "child command did not start a descendant")
+            identities.extend((pid, win32_utils.get_process_creation_time(pid)) for pid in descendants)
+            self.assertTrue(all(created for _, created in identities))
+            agent = backend._proc
+            agent.kill()
+            agent.wait(timeout=5)
+            for pid, created in identities:
+                self.assertTrue(win32_utils.wait_process_exit(pid, timeout_ms=5000, expected_creation_time=created), pid)
+        finally:
+            backend.destroy()
+            for pid, created in identities:
+                if created:
+                    win32_utils.terminate_process_pid(pid, expected_creation_time=created)
 
 
 if __name__ == "__main__":
