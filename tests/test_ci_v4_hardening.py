@@ -807,6 +807,32 @@ class TestAutoRoutingAndHandoffAndHelpers(unittest.TestCase):
         resolved = resolve_bin_dir()
         self.assertTrue((resolved / "AgyHiddenDesktopAgent.exe").is_file(), f"Missing exe in {resolved}")
 
+        # _resolve_dist_bin_dir MUST skip console script Scripts/agy-computer-mcp.exe and find share/agy_computer/bin!
+        with tempfile.TemporaryDirectory(prefix="agy_dist_rec_") as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "Scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "agy-computer-mcp.exe").write_bytes(b"stub")
+            native_dir = root / "share" / "agy_computer" / "bin"
+            native_dir.mkdir(parents=True)
+            (native_dir / "AgyHiddenDesktopAgent.exe").write_bytes(b"stub")
+
+            this_init = Path(agy_computer.__file__).resolve()
+            fake_dist = mock.MagicMock()
+            fake_dist.files = [
+                Path("../../Scripts/agy-computer-mcp.exe"),
+                Path("../../share/agy_computer/bin/AgyHiddenDesktopAgent.exe"),
+            ]
+            mapping = {
+                "agy_computer/__init__.py": this_init,
+                Path("../../Scripts/agy-computer-mcp.exe"): scripts_dir / "agy-computer-mcp.exe",
+                Path("../../share/agy_computer/bin/AgyHiddenDesktopAgent.exe"): native_dir / "AgyHiddenDesktopAgent.exe",
+            }
+            fake_dist.locate_file.side_effect = lambda p: mapping[p]
+            with mock.patch("importlib.metadata.distribution", return_value=fake_dist):
+                dist_bin = resolve_bin_dir()
+                self.assertEqual(dist_bin.resolve(), native_dir.resolve())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

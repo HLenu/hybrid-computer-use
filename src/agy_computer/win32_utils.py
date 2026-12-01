@@ -481,12 +481,29 @@ def release_exclusive_lock_file(handle: Optional[int], lock_path: Optional[Path]
             pass
 
 
-def _has_exe_files(path: Path) -> bool:
-    return path.is_dir() and any(path.glob("*.exe"))
+_NATIVE_HELPER_EXES = frozenset(
+    {
+        "agyhiddendesktopagent.exe",
+        "agychildsessionhost.exe",
+        "agysandboxrunner.exe",
+        "agysessionagent.exe",
+    }
+)
+
+
+def _has_native_exes(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    return any((path / name).is_file() for name in (
+        "AgyHiddenDesktopAgent.exe",
+        "AgyChildSessionHost.exe",
+        "AgySandboxRunner.exe",
+        "AgySessionAgent.exe",
+    ))
 
 
 def _resolve_dist_bin_dir() -> Optional[Path]:
-    """Locate bin/*.exe recorded in the installed distribution matching this module (handles --user/venv/target)."""
+    """Locate native Agy*.exe helpers recorded in the installed distribution matching this module."""
     this_init = (Path(__file__).resolve().parent / "__init__.py")
     try:
         dist = importlib.metadata.distribution("agy-computer")
@@ -503,12 +520,12 @@ def _resolve_dist_bin_dir() -> Optional[Path]:
         return None
     for f in files:
         parts = tuple(p.lower() for p in f.parts)
-        if parts and parts[-1].endswith(".exe"):
+        if parts and parts[-1] in _NATIVE_HELPER_EXES:
             try:
                 candidate_dir = Path(str(dist.locate_file(f))).resolve().parent
             except Exception:
                 continue
-            if _has_exe_files(candidate_dir):
+            if _has_native_exes(candidate_dir):
                 return candidate_dir
     return None
 
@@ -521,7 +538,7 @@ def resolve_bin_dir(bin_dir: Optional[str | Path] = None) -> Path:
     if env_bin:
         return Path(env_bin)
     pkg_bin = Path(__file__).resolve().parent / "bin"
-    if _has_exe_files(pkg_bin):
+    if _has_native_exes(pkg_bin):
         return pkg_bin
     dist_bin = _resolve_dist_bin_dir()
     if dist_bin is not None:
@@ -533,7 +550,7 @@ def resolve_bin_dir(bin_dir: Optional[str | Path] = None) -> Path:
         p.lower() in ("site-packages", "dist-packages")
         for p in Path(__file__).resolve().parts
     )
-    if not in_site_packages and _has_exe_files(repo_bin):
+    if not in_site_packages and _has_native_exes(repo_bin):
         return repo_bin
 
     candidates: List[Path] = []
@@ -551,7 +568,7 @@ def resolve_bin_dir(bin_dir: Optional[str | Path] = None) -> Path:
     except Exception:
         pass
     for cand in candidates:
-        if _has_exe_files(cand):
+        if _has_native_exes(cand):
             return cand
     return repo_bin
 

@@ -44,7 +44,7 @@ jobs:
           $env:PYTHONUSERBASE = $userBase
           try {
             python -m pip uninstall -y agy-computer | Out-Null
-            python -m pip install --user --no-deps .
+            python -m pip install --user --no-deps --no-warn-script-location .
             Push-Location $env:TEMP
             try {
               python -c "import os, pathlib, agy_computer; from agy_computer.win32_utils import resolve_bin_dir; b = resolve_bin_dir().resolve(); ub = pathlib.Path(os.environ['PYTHONUSERBASE']).resolve(); assert str(b).lower().startswith(str(ub).lower()), f'Expected bin_dir under PYTHONUSERBASE {ub}, got {b}'; assert (b / 'AgyHiddenDesktopAgent.exe').is_file(); assert (b / 'AgyChildSessionHost.exe').is_file(); assert (b / 'AgySandboxRunner.exe').is_file(); print('User-install binary resolution OK:', b)"
