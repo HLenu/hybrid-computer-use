@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![MCP Server](https://img.shields.io/badge/MCP-Server-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
-![Release](https://img.shields.io/badge/release-v0.4.0-blue)
+![Release](https://img.shields.io/badge/release-v0.5.0-blue)
 
 </div>
 
@@ -75,7 +75,26 @@ flowchart TD
 
 ## 快速开始
 
-要求：Windows 10/11 x64（`child_session` 需 **Pro / Enterprise / LTSC**），Python 3.10+。开发与验证环境为 Windows 11 IoT 企业版 LTSC。
+要求：Windows 10/11 x64（`child_session` 需 **Pro / Enterprise / LTSC**）。开发与验证环境为 Windows 11 IoT 企业版 LTSC。
+
+### 方式 A：一键 GUI 安装包（零前置依赖，推荐）
+
+1. 从 [GitHub Releases](https://github.com/HLenu/hybrid-computer-use/releases) 下载 `HybridComputerUse-v0.5.0-win-x64.zip`，解压后双击 **`Install.cmd`**。
+   - **零 Git / Python / pip 依赖：** 内置 Python Software Foundation 官方 Authenticode 签名的 Python 3.12.10 嵌入式运行时与纯标准库 Python 源码，并调用 Windows 自带签名的 `csc.exe` 在本地编译 5 个原生 x64 C# 辅助程序（约 3 秒）。
+   - **自动检测并配置客户端与 Skill：** 自动识别并写入 Antigravity（`~/.gemini/config/mcp_config.json`）、Claude Desktop、Cursor、Codex CLI（`~/.codex/config.toml`）和 Claude Code（`~/.claude.json`），同时安装 [`SKILL.md`](SKILL.md)。写入前自动生成 `.bak.*` 备份，并通过 `ReplaceFileW` 完整保留既有 MCP 服务器配置、TOML 注释/格式及 Windows DACL 权限。
+   - **自动端到端 `Doctor` 自检与干净卸载：** 安装后自动执行 `Doctor` 校验（5 个二进制文件 + MCP 25 工具 stdio 握手 + 实时 AppContainer 沙盒冒烟测试 + 可选 Child Session ACL 检查）。可通过 **`Uninstall.cmd`** 或 Windows“应用和功能”基于 `install_manifest.json` 干净卸载（仅删除受管文件、保留用户无关文件，并从客户端配置中移除 `agy-windows-computer`）。
+
+### 方式 B：PowerShell 一行命令（SHA-256 校验）
+
+```powershell
+irm https://github.com/HLenu/hybrid-computer-use/releases/latest/download/install.ps1 | iex
+```
+
+解压前会自动对照 `SHA256SUMS.txt` 校验 SHA-256 哈希值，随后启动安装器。
+
+### 方式 C：开发者安装（源码 / `pip`）
+
+需要 Python 3.10+ 与 Git：
 
 ```powershell
 git clone https://github.com/HLenu/hybrid-computer-use.git
@@ -86,8 +105,15 @@ pip install .             # 2. 标准安装（也支持 `pip install --user .`�
 
 - **为什么本地编译？** 辅助程序是体积很小的无签名 .NET 可执行文件，直接分发会触发 SmartScreen / 杀软误报，也要求你信任不透明的二进制。仓库只发布源码：几秒即可编译，并可审计 `native\*.cs`。
 - **打包与路径解析：** `pip install .`（含 `--user`）会将 `bin\*.exe` 安装到 `share/agy_computer/bin`，并通过分发元数据（`resolve_bin_dir()`）定位，因此脱离仓库根目录也可运行 `agy-computer-mcp`（与 `pip install -e .` 相同）。可选环境变量覆盖：`AGY_COMPUTER_BIN_DIR`。
+- **命令行安装工具：** 可使用 `python -m agy_computer.installer_cli {detect|configure|unconfigure|doctor}` 在命令行下检测、配置、卸载或自检 MCP 客户端与二进制。
 - 第 3 步：在 MCP 客户端中注册（见下）。`sandbox` 立即可用；使用 `child_session` 需在**管理员** PowerShell 中**一次性**执行 `.\scripts\setup_agent_env.ps1`（创建标准非管理员用户 `AgyDesktopAgent`，可用 `.\scripts\cleanup_agent_env.ps1` 完整回滚）。
-- **从 v0.3.0 升级到 v0.4.0：** 请在管理员 PowerShell 中重新运行一次 `.\scripts\setup_agent_env.ps1`，使 `sessions\` 与 `sandbox\` 对 `AgyDesktopAgent` 完成 ACL 封闭隔离（v0.4.0 会在持久化 `controlToken` 前强制校验此项）。
+  - **管理员目录保护与异账号 UAC 提权：** `setup_agent_env.ps1` 会将 `setup_agent_env.ps1`、`cleanup_agent_env.ps1` 和 `AgySessionAgent.exe` 暂存至独立的仅管理员可写目录 `C:\ProgramData\AgyComputerAdmin\`（含祖先路径 ACL 校验），并支持 `-HostUserSid` 参数——普通用户使用其他管理员账号通过 UAC 提权时，仍能将宿主机 ACL 与 `CurrentUser` DPAPI 凭据正确绑定到本人账户。
+- **从 v0.3.0 升级：** 请在管理员 PowerShell 中重新运行一次 `.\scripts\setup_agent_env.ps1`，使 `sessions\` 与 `sandbox\` 对 `AgyDesktopAgent` 完成 ACL 封闭隔离（持久化 `controlToken` 前会强制校验此项）。
+
+### 轻量级 Child Session（v0.5.0）
+
+- **`AgyChildSessionHost.exe` 默认开启 `rdpSlim`**（可通过 `AGY_CHILD_RDP_SLIM=0` 关闭；支持 `AGY_CHILD_COLOR_DEPTH=16|24|32` 调整色深，默认 `32`）：禁用壁纸、主题、动画及未使用的 RDP 设备/音频/位图重定向通道。实测宿主机 Host 私有内存降低 **-79%**（265.6 MB → 55.3 MB）、Host 显存降低 **-100%**（121 MB → 0 MB）、冷启动 Ready 耗时缩短约 8 秒，且零兼容性损失。
+- **可选 `-MinimalShell`（无 Explorer 桌面会话）：** 向 `scripts\setup_agent_env.ps1` 传入 `-MinimalShell`（或在 GUI 安装器中勾选 *Minimal Shell*），即可为 `AgyDesktopAgent` 设置按用户的 `HKCU\...\Winlogon\Shell` 并将系统级 `IniFileMapping\system.ini\boot\Shell` 切换为 `USR:`。未配置自定义系统/用户级 Shell 的普通 Windows 账户仍默认使用 Explorer（若机器上存在自定义系统 Shell 或其他账户自定义 `HKCU\...\Winlogon\Shell` 则可能受影响，运行 `cleanup_agent_env.ps1` 可干净恢复原值）。实测 Child Session 总内存降低 **-54% 至 -60%**（降至约 599–683 MB），总显存降低 **-80% 至 -84%**（降至约 45–50 MB）。详见 [`docs/minimal_shell_poc_report.md`](docs/minimal_shell_poc_report.md)。
 
 ## 接入客户端
 
@@ -117,7 +143,7 @@ command = "agy-computer-mcp"
 
 **Agent Skill** —— 将 [`SKILL.md`](SKILL.md) 复制到 Agent 的 skills 目录（如 `<skills-dir>/hybrid-computer-use/SKILL.md`），Agent 即可据此选择后端并正确调用全部工具。
 
-调优环境变量：`AGY_COMPUTER_BACKEND`（`child_session` | `sandbox` | `hidden_desktop` | `auto`）、`AGY_COMPUTER_BIN_DIR`、`AGY_IDLE_TIMEOUT_SEC`（300）、`AGY_WARM_IDLE_TIMEOUT_SEC`、`AGY_LOW_MEMORY_MB`（1536）、`AGY_LOW_MEMORY_IDLE_SEC`（15）、`AGY_MIN_SESSION_AGE_SEC`（15）、`AGY_LOGOFF_TIMEOUT_SEC`（20）、`AGY_REAPER_INTERVAL_SEC`（5）、`AGY_MCP_PRETTY_JSON`（设为 `1` 输出缩进 JSON；默认紧凑输出）。
+调优环境变量：`AGY_COMPUTER_BACKEND`（`child_session` | `sandbox` | `hidden_desktop` | `auto`）、`AGY_COMPUTER_BIN_DIR`、`AGY_CHILD_RDP_SLIM`（默认 `1`，设 `0` 关闭）、`AGY_CHILD_COLOR_DEPTH`（`16|24|32`，默认 `32`）、`AGY_IDLE_TIMEOUT_SEC`（300）、`AGY_WARM_IDLE_TIMEOUT_SEC`、`AGY_LOW_MEMORY_MB`（1536）、`AGY_LOW_MEMORY_IDLE_SEC`（15）、`AGY_MIN_SESSION_AGE_SEC`（15）、`AGY_LOGOFF_TIMEOUT_SEC`（20）、`AGY_REAPER_INTERVAL_SEC`（5）、`AGY_MCP_PRETTY_JSON`（设为 `1` 输出缩进 JSON；默认紧凑输出）。
 
 ## 25 个工具速查
 

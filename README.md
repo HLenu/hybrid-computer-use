@@ -10,7 +10,7 @@ English | [简体中文](README_CN.md)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![MCP Server](https://img.shields.io/badge/MCP-Server-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
-![Release](https://img.shields.io/badge/release-v0.4.0-blue)
+![Release](https://img.shields.io/badge/release-v0.5.0-blue)
 
 </div>
 
@@ -75,7 +75,26 @@ Raw result JSON is not published (it contains host snapshots); the test suites i
 
 ## Quick start
 
-Requirements: Windows 10/11 x64 (**Pro / Enterprise / LTSC** for `child_session`), Python 3.10+. Developed and verified on Windows 11 IoT Enterprise LTSC.
+Requirements: Windows 10/11 x64 (**Pro / Enterprise / LTSC** for `child_session`). Developed and verified on Windows 11 IoT Enterprise LTSC.
+
+### Option A: One-Click GUI Installer (Zero Prerequisites)
+
+1. Download `HybridComputerUse-v0.5.0-win-x64.zip` from [GitHub Releases](https://github.com/HLenu/hybrid-computer-use/releases), extract it, and double-click **`Install.cmd`**.
+   - **Zero Git / Python / pip prerequisites:** bundles official Python Software Foundation Authenticode-signed Python 3.12.10 Embeddable + pure-stdlib Python source, and compiles the 5 native x64 C# helpers locally (~3 s) via Windows' built-in signed `csc.exe`.
+   - **Auto-configures MCP clients & Skill:** detects and updates Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop, Cursor, Codex CLI (`~/.codex/config.toml`), and Claude Code (`~/.claude.json`), plus installs [`SKILL.md`](SKILL.md). Creates automatic `.bak.*` backups and preserves existing MCP servers, TOML comments/formatting, and Windows DACLs via `ReplaceFileW`.
+   - **Built-in Doctor & Clean Uninstall:** runs an automatic end-to-end `Doctor` check (5 binaries + MCP 25-tool stdio handshake + live AppContainer sandbox smoke + optional Child Session ACL check). Uninstall cleanly via **`Uninstall.cmd`** or Windows *Apps & Features* using `install_manifest.json` (removes only owned files, preserves unrelated user files, and removes `agy-windows-computer` from client configs).
+
+### Option B: PowerShell One-Liner (SHA-256 Verified)
+
+```powershell
+irm https://github.com/HLenu/hybrid-computer-use/releases/latest/download/install.ps1 | iex
+```
+
+Verifies the bundle's SHA-256 checksum against `SHA256SUMS.txt` before extraction, then launches the installer.
+
+### Option C: Developer Setup (from source / `pip`)
+
+Requires Python 3.10+ and Git:
 
 ```powershell
 git clone https://github.com/HLenu/hybrid-computer-use.git
@@ -86,8 +105,15 @@ pip install .             # 2. standard install (or `pip install --user .`, or `
 
 - **Why build locally?** The helpers are small unsigned .NET executables. Distributing unsigned binaries triggers SmartScreen / antivirus false positives and asks you to trust an opaque blob. Source only: compile in seconds and audit `native\*.cs`.
 - **Packaging:** `pip install .` (including `--user`) installs `bin\*.exe` into `share/agy_computer/bin` and resolves them via distribution metadata (`resolve_bin_dir()`), so `agy-computer-mcp` works outside the repository root just like `pip install -e .`. Optional override: `AGY_COMPUTER_BIN_DIR`.
+- **CLI installer utility:** `python -m agy_computer.installer_cli {detect|configure|unconfigure|doctor}` can inspect, configure, unconfigure, or verify MCP clients and binaries from the command line.
 - 3. Register the server in your MCP client (below). `sandbox` works immediately; for `child_session` run **once** from an elevated PowerShell: `.\scripts\setup_agent_env.ps1` (creates a standard, non-admin `AgyDesktopAgent` user; revert with `.\scripts\cleanup_agent_env.ps1`).
-- **Upgrading from v0.3.0 to v0.4.0:** re-run elevated `.\scripts\setup_agent_env.ps1` once so `sessions\` and `sandbox\` are ACL-sealed from `AgyDesktopAgent` (v0.4.0 enforces this before persisting `controlToken`).
+  - **Admin-protected elevation & Alternate-Admin UAC:** `setup_agent_env.ps1` stages `setup_agent_env.ps1`, `cleanup_agent_env.ps1`, and `AgySessionAgent.exe` into sibling Admin-only writable `C:\ProgramData\AgyComputerAdmin\` (with ancestor ACL verification) and supports `-HostUserSid` so standard users elevating with an alternate admin account still get host ACLs and `CurrentUser` DPAPI credentials bound to their own account.
+- **Upgrading from v0.3.0:** re-run elevated `.\scripts\setup_agent_env.ps1` once so `sessions\` and `sandbox\` are ACL-sealed from `AgyDesktopAgent` (enforced before persisting `controlToken`).
+
+### Lightweight Child Session (v0.5.0)
+
+- **`rdpSlim` enabled by default** in `AgyChildSessionHost.exe` (opt-out via `AGY_CHILD_RDP_SLIM=0`; optional color depth via `AGY_CHILD_COLOR_DEPTH=16|24|32`, default `32`): disables wallpaper, themes, animations, and unused RDP device/audio/bitmap redirection channels. Empirically cuts Host Private RAM by **-79%** (265.6 MB → 55.3 MB), Host VRAM by **-100%** (121 MB → 0 MB), and cold-start Ready time by ~8 s with zero compatibility loss.
+- **Optional `-MinimalShell` (No-Explorer Child Session):** pass `-MinimalShell` to `scripts\setup_agent_env.ps1` (or tick the *Minimal Shell* checkbox in the GUI installer) to set a per-user `HKCU\...\Winlogon\Shell` for `AgyDesktopAgent` and switch machine-wide `IniFileMapping\system.ini\boot\Shell` to `USR:`. Standard Windows accounts without a custom system shell or per-user `Winlogon\Shell` continue using Explorer (accounts with custom system/per-user shell overrides may be affected until `cleanup_agent_env.ps1` restores the original `IniFileMapping`). Empirically reduces total Child Session RAM by **-54% to -60%** (to ~599–683 MB) and total VRAM by **-80% to -84%** (to ~45–50 MB). See [`docs/minimal_shell_poc_report.md`](docs/minimal_shell_poc_report.md).
 
 ## Connect your client
 
@@ -117,7 +143,7 @@ command = "agy-computer-mcp"
 
 **Agent Skill** — copy [`SKILL.md`](SKILL.md) into your agent's skills folder (e.g. `<skills-dir>/hybrid-computer-use/SKILL.md`). It tells the agent which backend to pick and how to call every tool.
 
-Tuning env vars: `AGY_COMPUTER_BACKEND` (`child_session` | `sandbox` | `hidden_desktop` | `auto`), `AGY_COMPUTER_BIN_DIR`, `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_WARM_IDLE_TIMEOUT_SEC`, `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5), `AGY_MCP_PRETTY_JSON` (`1` for indented tool JSON; compact by default).
+Tuning env vars: `AGY_COMPUTER_BACKEND` (`child_session` | `sandbox` | `hidden_desktop` | `auto`), `AGY_COMPUTER_BIN_DIR`, `AGY_CHILD_RDP_SLIM` (`1` default, `0` to opt out), `AGY_CHILD_COLOR_DEPTH` (`16|24|32`, default `32`), `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_WARM_IDLE_TIMEOUT_SEC`, `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5), `AGY_MCP_PRETTY_JSON` (`1` for indented tool JSON; compact by default).
 
 ## The 25 tools
 

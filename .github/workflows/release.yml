@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.4.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build zero-prerequisite portable Release bundle
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_REF_TYPE: ${{ github.ref_type }}
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $verRegex = '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$'
+          $ver = if ($env:INPUT_VERSION) { $env:INPUT_VERSION.Trim().TrimStart("v") } else { "" }
+          if ($env:GH_REF_TYPE -eq "tag") {
+            if ($env:GH_REF_NAME -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+              throw "Invalid release tag format: $($env:GH_REF_NAME)"
+            }
+            $tagVer = $Matches[1]
+            if ($ver -and ($ver -ne $tagVer)) {
+              throw "Input version '$ver' does not match tag version '$tagVer'."
+            }
+            $ver = $tagVer
+          }
+          if ($ver) {
+            if ($ver -notmatch $verRegex) {
+              throw "Invalid version string: $ver"
+            }
+            ./installer/package_release.ps1 -Version $ver
+          } else {
+            ./installer/package_release.ps1
+          }
+
+      - name: End-to-end test portable bundle (Silent Install + Sandbox Doctor + Installed Uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = (Get-ChildItem dist -Filter "HybridComputerUse-v*-win-x64.zip")[0].FullName
+          $root = Join-Path $env:TEMP ("agy_rel_e2e_" + [Guid]::NewGuid().ToString("N"))
+          $bundle = Join-Path $root "bundle"
+          $homeDir = Join-Path $root "home"
+          $appData = Join-Path $root "appdata"
+          $localAppData = Join-Path $root "localappdata"
+          $installDir = Join-Path $localAppData "HybridComputerUse"
+          New-Item -ItemType Directory -Path $bundle, (Join-Path $homeDir ".gemini\config"), (Join-Path $appData "Claude"), (Join-Path $homeDir ".cursor"), (Join-Path $homeDir ".codex"), (Join-Path $homeDir ".claude") -Force | Out-Null
+
+          # Pre-seed unrelated sentinel entries in all 5 clients (plus TOML comments & multiline string)
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $jsonSeed = '{"mcpServers": {"sentinel-keep": {"command": "echo", "args": ["ok"]}}, "theme": "dark"}' + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $homeDir ".gemini\config\mcp_config.json"), $jsonSeed, $utf8)
+          [System.IO.File]::WriteAllText((Join-Path $appData "Claude\claude_desktop_config.json"), $jsonSeed, $utf8)
+          [System.IO.File]::WriteAllText((Join-Path $homeDir ".cursor\mcp.json"), $jsonSeed, $utf8)
+          [System.IO.File]::WriteAllText((Join-Path $homeDir ".claude.json"), $jsonSeed, $utf8)
+          $tomlSeed = "# Top comment`nnotes = `"`"`"line1`n`n`nline2`"`"`"`n`n[mcp_servers.sentinel-keep]`ncommand = `"echo`"`nargs = [`"ok`"]`n"
+          [System.IO.File]::WriteAllText((Join-Path $homeDir ".codex\config.toml"), $tomlSeed, $utf8)
+
+          try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $bundle -Force
+            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bundle "Install-HybridComputerUse.ps1") `
+              -Silent -SkipChildSession -InstallDir $installDir -Clients "auto" -Backend "auto" `
+              -HomeDir $homeDir -AppDataDir $appData -LocalAppDataDir $localAppData
+            if ($LASTEXITCODE -ne 0) { throw "Silent install failed with exit code $LASTEXITCODE" }
+
+            # Verify standalone Doctor + Sandbox smoke from an unrelated working directory
+            $py = Join-Path $installDir "runtime\python\python.exe"
+            $bin = Join-Path $installDir "app\bin"
+            Push-Location $env:TEMP
+            try {
+              $docOut = & $py -m agy_computer.installer_cli doctor --python-exe $py --bin-dir $bin --check-sandbox --json
+              if ($LASTEXITCODE -ne 0) { throw "Doctor --check-sandbox failed after silent install:`n$docOut" }
+              $docJson = $docOut | ConvertFrom-Json
+              if (-not $docJson.ok -or -not $docJson.checks.sandbox.ok) {
+                throw "Doctor sandbox check not ok: $docOut"
+              }
+            } finally {
+              Pop-Location
+            }
+
+            # Verify all 5 configs parsed with both sentinel & agy-windows-computer + all 3 SKILL.md files
+            $verifyPyLines = @(
+              'import json, pathlib, sys, tomllib',
+              'home, appdata = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])',
+              'mode = sys.argv[3]',
+              'json_paths = [',
+              '    home / ".gemini" / "config" / "mcp_config.json",',
+              '    appdata / "Claude" / "claude_desktop_config.json",',
+              '    home / ".cursor" / "mcp.json",',
+              '    home / ".claude.json",',
+              ']',
+              'for p in json_paths:',
+              '    d = json.loads(p.read_text(encoding="utf-8"))',
+              '    assert d["theme"] == "dark", f"theme lost in {p}"',
+              '    assert "sentinel-keep" in d["mcpServers"], f"sentinel lost in {p}"',
+              '    if mode == "installed":',
+              '        assert "agy-windows-computer" in d["mcpServers"], f"managed missing in {p}"',
+              '    else:',
+              '        assert "agy-windows-computer" not in d["mcpServers"], f"managed remained in {p}"',
+              'toml_p = home / ".codex" / "config.toml"',
+              'toml_txt = toml_p.read_text(encoding="utf-8")',
+              'assert "# Top comment" in toml_txt, "TOML comment lost"',
+              'td = tomllib.loads(toml_txt)',
+              'assert td["notes"] == "line1\n\n\nline2", f"TOML multiline mutated: {td[''notes'']!r}"',
+              'assert "sentinel-keep" in td["mcp_servers"], "TOML sentinel lost"',
+              'if mode == "installed":',
+              '    assert "agy-windows-computer" in td["mcp_servers"], "TOML managed missing"',
+              'else:',
+              '    assert "agy-windows-computer" not in td["mcp_servers"], "TOML managed remained"',
+              'skills = [',
+              '    home / ".gemini" / "config" / "skills" / "hybrid-computer-use" / "SKILL.md",',
+              '    home / ".codex" / "skills" / "hybrid-computer-use" / "SKILL.md",',
+              '    home / ".claude" / "skills" / "hybrid-computer-use" / "SKILL.md",',
+              ']',
+              'for sp in skills:',
+              '    if mode == "installed":',
+              '        assert sp.is_file(), f"Missing skill {sp}"',
+              '    else:',
+              '        assert not sp.exists(), f"Skill remained {sp}"',
+              'print(f"CONFIG VERIFY {mode.upper()} OK")'
+            )
+            $verifyPyPath = Join-Path $root "verify_configs.py"
+            [System.IO.File]::WriteAllText($verifyPyPath, ($verifyPyLines -join "`n") + "`n", $utf8)
+            & $py $verifyPyPath $homeDir $appData "installed"
+            if ($LASTEXITCODE -ne 0) { throw "Post-install config verification failed" }
+
+            # Verify default clean uninstall WITHOUT -SkipChildSession (even after Doctor created C:\ProgramData\AgyComputer\sandbox)
+            $installedUninst = Join-Path $installDir "Uninstall-HybridComputerUse.ps1"
+            if (-not (Test-Path -LiteralPath $installedUninst)) { throw "Installed uninstaller missing" }
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $installedUninst `
+              -Silent `
+              -HomeDir $homeDir -AppDataDir $appData -LocalAppDataDir $localAppData
+            if ($LASTEXITCODE -ne 0) { throw "Installed silent uninstall failed with exit code $LASTEXITCODE" }
+
+            # Wait up to 15s for deferred self-removal of $installDir to complete
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Test-Path -LiteralPath $installDir) -and ((Get-Date) -lt $deadline)) {
+              Start-Sleep -Milliseconds 300
+            }
+            if (Test-Path -LiteralPath $installDir) { throw "InstallDir still exists after installed uninstall: $installDir" }
+
+            # Parse all 5 configs using bundled python from $bundle (since installed dir is now deleted)
+            $bundlePy = Join-Path $bundle "runtime\python\python.exe"
+            & $bundlePy $verifyPyPath $homeDir $appData "uninstalled"
+            if ($LASTEXITCODE -ne 0) { throw "Post-uninstall config verification failed" }
+            Write-Output "RELEASE BUNDLE E2E INSTALL + SANDBOX DOCTOR + INSTALLED UNINSTALL PASSED!"
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybrid-computer-use-release-win-x64
+          path: |
+            dist/HybridComputerUse-v*-win-x64.zip
+            dist/install.ps1
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/HybridComputerUse-v*-win-x64.zip
+            dist/install.ps1
+            dist/SHA256SUMS.txt

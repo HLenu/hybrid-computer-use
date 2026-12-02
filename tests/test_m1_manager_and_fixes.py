@@ -195,7 +195,7 @@ def test_2_mcp_hardening_and_multi_id(results: Dict[str, Any]) -> None:
 
         # Server still healthy!
         init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        assert init["result"]["serverInfo"]["version"] == "0.4.0"
+        assert init["result"]["serverInfo"]["version"] == "0.5.0"
 
         tools_resp = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]

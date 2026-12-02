@@ -3,9 +3,9 @@ name: hybrid-computer-use
 description: Operate an isolated Windows computer (separate Child Session desktop, or a headless AppContainer sandbox) via the agy-windows-computer MCP server (25 tools). Use for GUI automation that must not disturb the user's mouse/keyboard/focus, or to run untrusted CLI/scripts/archives under hard memory/process/network limits.
 ---
 
-# hybrid-computer-use (MCP server `agy-windows-computer`, 25 tools)
+# hybrid-computer-use (v0.5.0, MCP server `agy-windows-computer`, 25 tools)
 
-Server command: `agy-computer-mcp` (or `python -m agy_computer.mcp_server`). Windows only. Requires `native\build.ps1` and `pip install .` (including `--user` or `-e .`; resolves binaries via `resolve_bin_dir()` or `AGY_COMPUTER_BIN_DIR`). Upgrading from v0.3.0: re-run elevated `scripts\setup_agent_env.ps1` once so `sessions\` and `sandbox\` are ACL-sealed.
+Server command: `agy-computer-mcp` (or `python -m agy_computer.mcp_server`). Windows only. Install via the zero-prerequisite one-click bundle (`Install.cmd` or `irm https://github.com/HLenu/hybrid-computer-use/releases/latest/download/install.ps1 | iex`), or from source (`native\build.ps1` + `pip install .` / `--user` / `-e .`; resolves binaries via `resolve_bin_dir()` or `AGY_COMPUTER_BIN_DIR`). Verify setup/clients/binaries anytime with `python -m agy_computer.installer_cli doctor`. Upgrading from v0.3.0: re-run elevated `scripts\setup_agent_env.ps1` once so `sessions\` and `sandbox\` are ACL-sealed.
 
 ## 1. Pick a backend (explicit or `backend="auto"`)
 
@@ -28,7 +28,8 @@ Rule of thumb: GUI needed -> `child_session`. Pure command/file work, or anythin
 - Shares the host kernel (not a VM). Do not treat it as protection against kernel exploits.
 
 ### `child_session` capability boundary
-- Needs one-time elevated `scripts\setup_agent_env.ps1` (creates a standard, non-admin user, enables Child Sessions). Windows Pro/Enterprise/LTSC.
+- Needs one-time elevated `scripts\setup_agent_env.ps1` (creates standard, non-admin `AgyDesktopAgent`, enables Child Sessions; supports `-HostUserSid` for alternate-admin UAC, and optional `-MinimalShell` for no-Explorer Child Session reducing total RAM to ~599–683 MB). Windows Pro/Enterprise/LTSC.
+- `rdpSlim` is enabled by default in `AgyChildSessionHost.exe` (opt-out via `AGY_CHILD_RDP_SLIM=0`; color depth via `AGY_CHILD_COLOR_DEPTH=16|24|32`), cutting Host Private RAM by 79% and Host VRAM by 100%.
 - Pool limit is 1. A second `computer_id` gets an error unless `conflict_policy` is `evict_idle` (evict only if idle) or `evict` (force).
 - Idle sessions are auto-reclaimed (idle timeout / low host memory); the next use cold-starts again unless it was kept alive.
 
@@ -67,4 +68,4 @@ Untrusted/CLI (sandbox):
 - Never request `allow_network`/`allow_loopback` unless the task requires it.
 - Always `computer_destroy` what you created.
 
-Env tuning (set in the MCP client config): `AGY_COMPUTER_BACKEND` (`child_session` | `sandbox` | `hidden_desktop` | `auto`), `AGY_COMPUTER_BIN_DIR`, `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_WARM_IDLE_TIMEOUT_SEC`, `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5), `AGY_MCP_PRETTY_JSON` (`1` for indented output; compact by default).
+Env tuning (set in the MCP client config): `AGY_COMPUTER_BACKEND` (`child_session` | `sandbox` | `hidden_desktop` | `auto`), `AGY_COMPUTER_BIN_DIR`, `AGY_CHILD_RDP_SLIM` (`1` default, `0` to opt out), `AGY_CHILD_COLOR_DEPTH` (`16|24|32`, default `32`), `AGY_IDLE_TIMEOUT_SEC` (300), `AGY_WARM_IDLE_TIMEOUT_SEC`, `AGY_LOW_MEMORY_MB` (1536), `AGY_LOW_MEMORY_IDLE_SEC` (15), `AGY_MIN_SESSION_AGE_SEC` (15), `AGY_LOGOFF_TIMEOUT_SEC` (20), `AGY_REAPER_INTERVAL_SEC` (5), `AGY_MCP_PRETTY_JSON` (`1` for indented output; compact by default).

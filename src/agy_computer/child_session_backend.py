@@ -382,6 +382,15 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
         state_file = Path(tempfile.gettempdir()) / f"agy_child_state_{self.computer_id}_{run_id}.json"
         self._temp_files.extend([state_file, Path(str(state_file) + ".launcher.log")])
 
+        rdp_slim_env = os.environ.get("AGY_CHILD_RDP_SLIM", "1").strip().lower()
+        rdp_slim = rdp_slim_env not in ("0", "false", "no", "off")
+        try:
+            color_depth = int(os.environ.get("AGY_CHILD_COLOR_DEPTH", "32").strip())
+        except ValueError:
+            color_depth = 32
+        if color_depth not in (16, 24, 32):
+            color_depth = 32
+
         cfg = {
             "computerId": self.computer_id,
             "user": self.username,
@@ -398,6 +407,8 @@ class ChildSessionBackend(RpcComputerBackendMixin, ComputerBackend):
             "bootFile": str(self.boot_file),
             "workspaceDir": str(self.workspace_dir),
             "logoffOnExit": not self.keep_session_alive,
+            "rdpSlim": rdp_slim,
+            "colorDepth": color_depth,
         }
         # Pass config + password strictly over anonymous stdin pipe — ZERO password on disk!
         stdin_payload = json.dumps(cfg).encode("utf-8")

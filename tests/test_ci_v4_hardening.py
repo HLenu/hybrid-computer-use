@@ -189,8 +189,8 @@ class _FakeGuiBackend(ComputerBackend):
 
 class TestMcpProtocolAndConcurrency(unittest.TestCase):
     def test_version_sync_tool_count_and_env_float(self) -> None:
-        self.assertEqual(agy_computer.__version__, "0.4.0")
-        self.assertEqual(SERVER_VERSION, "0.4.0")
+        self.assertEqual(agy_computer.__version__, "0.5.0")
+        self.assertEqual(SERVER_VERSION, "0.5.0")
         self.assertEqual(len(TOOLS), 25)
         os.environ["AGY_TEST_BAD_FLOAT"] = "not-a-number"
         try:

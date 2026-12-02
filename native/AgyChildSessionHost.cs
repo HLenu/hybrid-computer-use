@@ -503,6 +503,9 @@ class AgyChildSessionHost
         string workspaceDir = cfg.ContainsKey("workspaceDir") ? Convert.ToString(cfg["workspaceDir"]) : "";
         string computerId = cfg.ContainsKey("computerId") ? Convert.ToString(cfg["computerId"]) : "default";
         bool logoffOnExit = !cfg.ContainsKey("logoffOnExit") || Convert.ToBoolean(cfg["logoffOnExit"]);
+        bool rdpSlim = !cfg.ContainsKey("rdpSlim") || Convert.ToBoolean(cfg["rdpSlim"]);
+        int colorDepth = cfg.ContainsKey("colorDepth") ? Convert.ToInt32(cfg["colorDepth"]) : 32;
+        if (colorDepth != 16 && colorDepth != 24 && colorDepth != 32) colorDepth = 32;
 
         var shared = new HostSharedState
         {
@@ -606,13 +609,28 @@ class AgyChildSessionHost
         SetClearTextPassword(ocx, pass);
         rdp.DesktopWidth = width;
         rdp.DesktopHeight = height;
-        rdp.ColorDepth = 32;
+        rdp.ColorDepth = colorDepth;
 
         dynamic adv = rdp.AdvancedSettings9;
         adv.EnableCredSspSupport = true;
         adv.AuthenticationLevel = 0;
         adv.RedirectClipboard = false;
         adv.SmartSizing = true;
+
+        if (rdpSlim)
+        {
+            // Disable wallpaper (0x1), full-window drag (0x2), menu anims (0x4), theming (0x8), cursor shadow (0x20),
+            // and unused RDP redirection channels/bitmap persistence (empirically cuts Host RAM ~79%, Host VRAM ~100%).
+            try { adv.PerformanceFlags = 0x01 | 0x02 | 0x04 | 0x08 | 0x20; } catch { }
+            try { adv.RedirectDrives = false; } catch { }
+            try { adv.RedirectPrinters = false; } catch { }
+            try { adv.RedirectPorts = false; } catch { }
+            try { adv.RedirectSmartCards = false; } catch { }
+            try { adv.RedirectPOSDevices = false; } catch { }
+            try { adv.AudioRedirectionMode = 2; } catch { }
+            try { adv.BitmapPeristence = 0; } catch { }
+            try { adv.DisableRdpdr = 1; } catch { }
+        }
 
         var ext = (IMsRdpExtendedSettings)ocx;
         object vTrue = true;
