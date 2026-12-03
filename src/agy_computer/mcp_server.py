@@ -12,12 +12,12 @@ v0.4.0 upgrades:
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
 import threading
-from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from . import __version__
 from .backend import ComputerBackend
@@ -31,6 +31,8 @@ SERVER_VERSION = __version__
 PROTOCOL_VERSION = "2024-11-05"
 
 _MAX_QUEUE_PER_ID = 64
+_MAX_WORK_REQUESTS = 128
+_MAX_CONTROL_REQUESTS = 32
 
 _CONTROL_TOOLS = frozenset(
     {
@@ -846,6 +848,12 @@ class McpComputerServer:
                 return
         self._write_response(stdout_raw, is_binary, resp)
 
+    def _finish_request(self, req_id: Any, cancel_ev: threading.Event, capacity: threading.BoundedSemaphore) -> None:
+        with self._state_lock:
+            if self._active_requests.get(req_id) is cancel_ev:
+                del self._active_requests[req_id]
+        capacity.release()
+
     def _cleanup_lane_if_idle_locked(self, lane_key: str, lane: _SerialLane) -> None:
         if (
             not lane.queue
@@ -888,7 +896,6 @@ class McpComputerServer:
         lane_key: str,
         work_pool: ThreadPoolExecutor,
         task_fn: Callable[[], None],
-        futures: Set[Future],
         *,
         on_admit: Optional[Callable[[_SerialLane], None]] = None,
     ) -> bool:
@@ -921,15 +928,8 @@ class McpComputerServer:
                     except Exception:
                         pass
 
-            fut = work_pool.submit(_drain)
-            with self._state_lock:
-                futures.add(fut)
-            fut.add_done_callback(lambda f: self._discard_future(futures, f))
+            work_pool.submit(_drain)
         return True
-
-    def _discard_future(self, futures: Set[Future], fut: Future) -> None:
-        with self._state_lock:
-            futures.discard(fut)
 
     def run_stdio(self) -> None:
         stdin_bin = getattr(sys.stdin, "buffer", None)
@@ -941,7 +941,8 @@ class McpComputerServer:
 
         control_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy-mcp-ctrl")
         work_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="agy-mcp-work")
-        active_futures: Set[Future] = set()
+        control_capacity = threading.BoundedSemaphore(_MAX_CONTROL_REQUESTS)
+        work_capacity = threading.BoundedSemaphore(_MAX_WORK_REQUESTS)
 
         try:
             for raw_line in stdin_src:
@@ -1003,17 +1004,32 @@ class McpComputerServer:
                     assert parsed is not None
                     tool_name, tool_args = parsed
 
+                    is_control = tool_name in _CONTROL_TOOLS
+                    capacity = control_capacity if is_control else work_capacity
                     cancel_ev = threading.Event()
+                    admission_error = None
                     with self._state_lock:
                         if req_id in self._active_requests:
-                            dup_err = {
+                            admission_error = {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
                                 "error": {"code": -32600, "message": f"Duplicate in-flight request id: {req_id!r}"},
                             }
-                            self._write_response(stdout_dst, use_binary_out, dup_err)
-                            continue
-                        self._active_requests[req_id] = cancel_ev
+                        elif not capacity.acquire(blocking=False):
+                            queue_name = "control" if is_control else "work"
+                            admission_error = {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "isError": True,
+                                    "content": [{"type": "text", "text": f"Error: {queue_name} request capacity reached"}],
+                                },
+                            }
+                        else:
+                            self._active_requests[req_id] = cancel_ev
+                    if admission_error is not None:
+                        self._write_response(stdout_dst, use_binary_out, admission_error)
+                        continue
 
                     cid = str(tool_args.get("computer_id") or "default")
                     if tool_name in _ORDERED_INSTANCE_TOOLS:
@@ -1051,6 +1067,7 @@ class McpComputerServer:
                             _is_create: bool = is_create,
                             _own_token: Optional[_CreateToken] = own_create_token,
                             _cid: str = cid,
+                            _capacity: threading.BoundedSemaphore = capacity,
                         ) -> None:
                             try:
                                 if _ev.is_set():
@@ -1110,20 +1127,16 @@ class McpComputerServer:
                                             if ln.latest_create is _own_token:
                                                 ln.latest_create = None
                                             self._cleanup_lane_if_idle_locked(_cid, ln)
+                                self._finish_request(_req_id, _ev, _capacity)
 
                         enqueued = self._enqueue_lane_task(
                             cid,
                             work_pool,
                             _run_ordered,
-                            active_futures,
                             on_admit=_on_admit_ordered,
                         )
                         if not enqueued:
-                            with self._state_lock:
-                                self._active_requests.pop(req_id, None)
-                                ln = self._lanes.get(cid)
-                                if ln is not None:
-                                    self._cleanup_lane_if_idle_locked(cid, ln)
+                            self._finish_request(req_id, cancel_ev, capacity)
                             self._write_response(
                                 stdout_dst,
                                 use_binary_out,
@@ -1137,7 +1150,7 @@ class McpComputerServer:
                                 },
                             )
                     else:
-                        pool = control_pool if tool_name in _CONTROL_TOOLS else work_pool
+                        pool = control_pool if is_control else work_pool
                         parallel_token: Optional[_CreateToken] = None
                         parallel_gen: Optional[int] = None
                         if tool_name in _GENERATION_PINNED_PARALLEL_TOOLS:
@@ -1159,25 +1172,24 @@ class McpComputerServer:
                             _token: Optional[_CreateToken] = parallel_token,
                             _gen: Optional[int] = parallel_gen,
                             _cid: str = cid,
+                            _capacity: threading.BoundedSemaphore = capacity,
                         ) -> None:
-                            if _ev.is_set():
-                                with self._state_lock:
-                                    self._active_requests.pop(_req_id, None)
-                                return
-                            if _token is not None:
-                                _gen, err_resp = self._await_create_token(_req_id, _ev, _token, _cid)
-                                if err_resp is not None:
-                                    self._emit_if_not_cancelled(_req_id, _ev, stdout_dst, use_binary_out, err_resp)
+                            try:
+                                if _ev.is_set():
                                     return
-                                if _gen is None:
-                                    return
-                            resp = self._execute_tool_response(_req_id, _name, _args, expected_generation=_gen)
-                            self._emit_if_not_cancelled(_req_id, _ev, stdout_dst, use_binary_out, resp)
+                                if _token is not None:
+                                    _gen, err_resp = self._await_create_token(_req_id, _ev, _token, _cid)
+                                    if err_resp is not None:
+                                        self._emit_if_not_cancelled(_req_id, _ev, stdout_dst, use_binary_out, err_resp)
+                                        return
+                                    if _gen is None:
+                                        return
+                                resp = self._execute_tool_response(_req_id, _name, _args, expected_generation=_gen)
+                                self._emit_if_not_cancelled(_req_id, _ev, stdout_dst, use_binary_out, resp)
+                            finally:
+                                self._finish_request(_req_id, _ev, _capacity)
 
-                        fut = pool.submit(_run_parallel)
-                        with self._state_lock:
-                            active_futures.add(fut)
-                        fut.add_done_callback(lambda f: self._discard_future(active_futures, f))
+                        pool.submit(_run_parallel)
                     continue
 
                 resp = self.handle_message(msg)

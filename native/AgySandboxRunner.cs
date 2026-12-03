@@ -7,6 +7,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
@@ -958,6 +959,7 @@ class AgySandboxRunner
         IntPtr scPtr = IntPtr.Zero;
         IntPtr handleListPtr = IntPtr.Zero;
         IntPtr attrList = IntPtr.Zero;
+        bool attrInitialized = false;
         Thread iocpThread = null;
         bool stdoutOwnedByDrain = false;
         bool stderrOwnedByDrain = false;
@@ -1027,7 +1029,7 @@ class AgySandboxRunner
             bool processLimitExceeded = false;
             int abnormalExitCount = 0;
             uint observedAbnormalCode = 0;
-            var activeZeroEvent = new ManualResetEventSlim(false);
+            var activeZero = new TaskCompletionSource<bool>();
             IntPtr jobForWatcher = hJob;
             IntPtr iocpForWatcher = hIocp;
 
@@ -1074,7 +1076,7 @@ class AgySandboxRunner
                     }
                     else if (msgId == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO)
                     {
-                        activeZeroEvent.Set();
+                        activeZero.TrySetResult(true);
                     }
                 }
             });
@@ -1119,6 +1121,7 @@ class AgySandboxRunner
             attrList = Marshal.AllocHGlobal(listSize);
             if (!InitializeProcThreadAttributeList(attrList, 2, 0, ref listSize))
                 throw new Exception("InitializeProcThreadAttributeList failed err=" + Marshal.GetLastWin32Error());
+            attrInitialized = true;
             if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                 scPtr, (IntPtr)Marshal.SizeOf(typeof(SECURITY_CAPABILITIES)), IntPtr.Zero, IntPtr.Zero))
                 throw new Exception("UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed err=" + Marshal.GetLastWin32Error());
@@ -1196,6 +1199,8 @@ class AgySandboxRunner
                 resumed = true;
 
                 uint waitRes = WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
+                if (waitRes != WAIT_TIMEOUT && waitRes != WAIT_OBJECT_0)
+                    throw new Exception("WaitForSingleObject failed err=" + Marshal.GetLastWin32Error());
                 bool timedOut = (waitRes == WAIT_TIMEOUT);
 
                 uint rawExitCode = 0;
@@ -1206,7 +1211,7 @@ class AgySandboxRunner
 
                 // Always terminate the entire job after main process exits or times out (guarantees 0 detached children).
                 TerminateJobObject(hJob, timedOut ? 1u : rawExitCode);
-                activeZeroEvent.Wait(2000);
+                activeZero.Task.Wait(2000);
 
                 // Verify accounting shows 0 active processes (short bounded spin if kernel teardown still finishing).
                 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
@@ -1280,7 +1285,6 @@ class AgySandboxRunner
                 CloseHandle(pi.hProcess);
                 outDrain.Buffer.Dispose();
                 errDrain.Buffer.Dispose();
-                activeZeroEvent.Dispose();
             }
         }
         finally
@@ -1300,7 +1304,8 @@ class AgySandboxRunner
             if (hStderrWrite != IntPtr.Zero) CloseHandle(hStderrWrite);
             if (!stdoutOwnedByDrain && hStdoutRead != IntPtr.Zero) CloseHandle(hStdoutRead);
             if (!stderrOwnedByDrain && hStderrRead != IntPtr.Zero) CloseHandle(hStderrRead);
-            if (attrList != IntPtr.Zero) { DeleteProcThreadAttributeList(attrList); Marshal.FreeHGlobal(attrList); }
+            if (attrInitialized) DeleteProcThreadAttributeList(attrList);
+            if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
             if (handleListPtr != IntPtr.Zero) Marshal.FreeHGlobal(handleListPtr);
             if (scPtr != IntPtr.Zero) Marshal.FreeHGlobal(scPtr);
             if (envBlock != IntPtr.Zero) Marshal.FreeHGlobal(envBlock);
