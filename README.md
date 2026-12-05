@@ -11,6 +11,7 @@ English | [简体中文](README_CN.md)
 ![MCP Server](https://img.shields.io/badge/MCP-Server-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Release](https://img.shields.io/badge/release-v0.5.0-blue)
+[![M8ven Score](https://m8ven.ai/badge/mcp/hlenu-hybrid-computer-use-dfgecv?v=60ea0ff6b1d5024d98cf55093f9833c5)](https://m8ven.ai/mcp/hlenu-hybrid-computer-use-dfgecv?s=readme)
 
 </div>
 
