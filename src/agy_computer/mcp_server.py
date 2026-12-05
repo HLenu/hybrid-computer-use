@@ -93,6 +93,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_create",
         "description": "Create and start an isolated Windows environment for Computer Use (does not disturb host mouse/keyboard/focus). Supports backend='auto' for automatic hybrid task routing.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -174,6 +180,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_destroy",
         "description": "Destroy the active isolated Windows desktop and clean up its session.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -187,6 +199,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_observe",
         "description": "Observe current desktop state: open windows + UI Automation semantic tree (with generation-tagged refs e1@N..eK@N) + optional screenshot image (default JPEG for speed). Set annotate=true for Set-of-Mark boxes.",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -204,6 +222,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_screenshot",
         "description": "Capture a screenshot of the isolated desktop (supports JPEG/PNG and downscaling).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -217,11 +241,23 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_list_windows",
         "description": "List visible windows inside the isolated desktop.",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "computer_inspect_ui",
         "description": "Inspect the UI Automation semantic tree for the foreground or specified window, returning generation-tagged ref IDs (e1@N..eK@N).",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -234,6 +270,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_invoke",
         "description": "Invoke a UI element by its generation-tagged ref ID from the latest observe/inspectUI (e.g. 'e3@12'; stale refs are rejected).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -246,6 +288,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_set_value",
         "description": "Set text on a UI element by its generation-tagged ref ID from the latest observe/inspectUI (uses UIA ValuePattern first, focus+type fallback).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -260,6 +308,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_click",
         "description": "Click at screen coordinates (x, y) inside the isolated desktop.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -273,6 +327,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_double_click",
         "description": "Double-click at screen coordinates (x, y).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
@@ -282,6 +342,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_move",
         "description": "Move mouse cursor to (x, y) inside the isolated desktop.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
@@ -291,6 +357,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_drag",
         "description": "Drag mouse from (x1, y1) to (x2, y2).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -306,6 +378,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_scroll",
         "description": "Scroll wheel at (x, y). Negative delta_y scrolls down; positive scrolls up.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -320,6 +398,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_type",
         "description": "Type Unicode text into the currently focused control inside the isolated desktop.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {"text": {"type": "string"}},
@@ -329,6 +413,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_key",
         "description": "Send a key or hotkey combo (e.g. 'Enter', 'Tab', 'Escape', 'Ctrl+S', 'Alt+F4').",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {"key": {"type": "string"}},
@@ -338,6 +428,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_launch",
         "description": "Launch a GUI application inside the isolated desktop (e.g. 'notepad.exe').",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -352,6 +448,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_exec",
         "description": "Run a shell command inside the isolated environment (JobObject-bounded tree + output cap) and return exitCode, stdout, stderr.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -366,16 +468,34 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_pause",
         "description": "Pause agent input actions on the isolated desktop (waits for active input to quiesce).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "computer_resume",
         "description": "Resume agent input actions on the isolated desktop.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "computer_preview",
         "description": "Show/hide live preview window with control bar (Pause/Resume, Take Control/Return to AGY, Hide) for ChildSessionBackend.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -390,11 +510,23 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_status",
         "description": "Query live session, preview window, human Take Control, and agent pause status (passive, does not reset idle timer).",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "computer_upload_file",
         "description": "Copy a file from host into the isolated desktop's ACL-scoped shared workspace (TOCTOU/reparse-safe).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -407,6 +539,12 @@ _BASE_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_download_file",
         "description": "Copy a file from the isolated desktop workspace back to host_dest (TOCTOU/reparse/hardlink-safe).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -423,11 +561,23 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "computer_list",
         "description": "List managed computer instances, active Child Session pool usage, reclamation policy, and host memory status.",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "computer_reclaim",
         "description": "Trigger idle/low-memory reclamation (respects active human Take Control, preview-pause, and in-flight work).",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
